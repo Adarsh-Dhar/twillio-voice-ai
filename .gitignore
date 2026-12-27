@@ -1,0 +1,78 @@
+# See https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files for more about ignoring files.
+
+# compiled output
+dist
+tmp
+out-tsc
+*.tsbuildinfo
+.expo
+.expo-shared
+
+# dependencies
+node_modules
+
+# Environment variables
+.env
+.env.local
+
+# Stress test credentials
+stress-kit/.env
+stress-kit/tokens.json
+stress-kit/results/
+stress-kit/.accounts.json
+
+# IDEs and editors
+/.idea
+.project
+.classpath
+.c9/
+*.launch
+.settings/
+*.sublime-workspace
+
+# IDE - VSCode
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# misc
+/.sass-cache
+/connect.lock
+/coverage
+/libpeerconnection.log
+npm-debug.log
+yarn-error.log
+testem.log
+/typings
+*.log
+
+# System Files
+.DS_Store
+Thumbs.db
+
+.cursor/rules/nx-rules.mdc
+.github/instructions/nx.instructions.md
+
+
+.local
+/lib/generated/prisma
+lib/db-prisma/generated/
+
+.windsurf
+.agents
+.claude
+
+.env.local
+
+# SQLite databases
+prisma/dev.db
+prisma/dev.db-shm
+prisma/dev.db-wal
+dev.db
+dev.db-shm
+dev.db-wal
+
+claude
+

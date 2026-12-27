@@ -1,0 +1,240 @@
+import { Router, type IRouter, type RequestHandler } from "express";
+import { GoogleGenAI } from "@google/genai";
+import { prisma } from "@workspace/db-prisma";
+import { logger } from "../lib/logger";
+import { asyncHandler } from "../lib/asyncHandler";
+import { dialContact, normalizePhone } from "../services/twilioCall";
+import mammoth from "mammoth";
+import multer from "multer";
+import { checkUpload, MAX_FILE_BYTES, MAX_FILES_PER_CONTACT } from "../services/contactFiles";
+import { recordCallStatus } from "../services/callStatus";
+import { EDITABLE_FIELDS, STATUSES } from "../services/claimRecord";
+import { LANGUAGES, verifySources, CLAIM_PROMPT, READABLE_MIME, parseClaimAnalysis } from "../services/claimmate";
+
+// Mounted at /claims (individual accounts only). Every /:claimId route checks ownership.
+const router: IRouter = Router();
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_FILE_BYTES, files: 1 } });
+const MAX_TOTAL_BYTES = 14 * 1024 * 1024; // inline request limit, leaving room for base64
+
+// Both actions cost money, so cap them per user (per server instance).
+const hits = new Map<string, number[]>();
+const limit = (name: string, max: number): RequestHandler => (req, res, next) => {
+  const key = `${name}:${req.userId}`;
+  const recent = (hits.get(key) ?? []).filter((t) => t > Date.now() - 10 * 60_000);
+  if (recent.length >= max) { res.status(429).json({ error: "Too many requests. Try again in a few minutes." }); return; }
+  hits.set(key, [...recent, Date.now()]);
+  next();
+};
+
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+const owned = (userId: string, id: unknown) => prisma.claim.findFirst({ where: { id: String(id), ownerId: userId } });
+
+const CLAIM_TYPES = ["cashless", "reimbursement"];
+
+/** Returns the clean fields, or an error message for values outside the allowed lists. */
+function details(body: any): { data: Partial<Record<(typeof EDITABLE_FIELDS)[number], string>>; error?: string } {
+  const data: Partial<Record<(typeof EDITABLE_FIELDS)[number], string>> = {};
+  for (const k of EDITABLE_FIELDS) {
+    if (typeof body?.[k] === "string") data[k] = body[k].trim().slice(0, 600);
+  }
+  if (data.status !== undefined && !STATUSES.includes(data.status)) return { data, error: "Unknown status" };
+  if (data.claimType && !CLAIM_TYPES.includes(data.claimType)) return { data, error: "Claim type must be cashless or reimbursement" };
+  return { data };
+}
+
+router.get("/", asyncHandler(async (req, res) => {
+  res.json(await prisma.claim.findMany({
+    where: { ownerId: req.userId!, archivedAt: req.query.archived ? { not: null } : null }, orderBy: { updatedAt: "desc" }, omit: { analysis: true },
+    include: { contact: { select: { name: true } } },
+  }));
+}, "Failed to load claims"));
+
+router.post("/", asyncHandler(async (req, res) => {
+  const contact = await prisma.account.findFirst({
+    where: { id: String(req.body?.contactId), ownerId: req.userId!, isService: true }, select: { id: true },
+  });
+  if (!contact) { res.status(404).json({ error: "Insurer contact not found" }); return; }
+  const { data, error } = details(req.body);
+  if (error) { res.status(400).json({ error }); return; }
+  const claim = await prisma.claim.create({
+    data: { ...data, contactId: contact.id, ownerId: req.userId!, events: { create: { type: "created", summary: "Claim created" } } },
+  });
+  res.status(201).json({ id: claim.id });
+}, "Failed to create claim"));
+
+router.use("/:claimId", asyncHandler(async (req, res, next) => {
+  const claim = await owned(req.userId!, req.params.claimId);
+  if (!claim) { res.status(404).json({ error: "Claim not found" }); return; }
+  res.locals.claim = claim;
+  next();
+}, "Failed to load claim"));
+
+router.get("/:claimId", asyncHandler(async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json(await prisma.claim.findUnique({
+    where: { id: res.locals.claim.id },
+    include: {
+      contact: { select: { name: true } },
+      events: { orderBy: { createdAt: "desc" }, take: 50 },
+      files: { select: { id: true, filename: true }, orderBy: { createdAt: "desc" } },
+      calls: {
+        orderBy: { createdAt: "desc" }, take: 5,
+        select: { id: true, status: true, createdAt: true, providerSid: true, messages: { orderBy: { createdAt: "asc" }, select: { id: true, role: true, content: true } } },
+      },
+    },
+  }));
+}, "Failed to load claim"));
+
+router.patch("/:claimId", asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  const { data, error } = details(req.body);
+  if (error) { res.status(400).json({ error }); return; }
+  const changes = Object.entries(data).flatMap(([field, to]) =>
+    (claim[field] ?? "") === to ? [] : [{ field, from: claim[field] ?? "", to }]);
+  if (changes.length) {
+    await prisma.claim.update({
+      where: { id: claim.id },
+      data: { ...data, events: { create: { type: "edit", summary: `You edited ${changes.map((c) => c.field).join(", ")}`, data: { source: "user", changes } } } },
+    });
+  }
+  res.sendStatus(204);
+}, "Failed to save claim"));
+
+/** The policyholder confirms (and may correct) what was extracted from a call. */
+router.post("/:claimId/events/:eventId/confirm", asyncHandler(async (req, res) => {
+  const event = await prisma.claimEvent.findFirst({ where: { id: String(req.params.eventId), claimId: res.locals.claim.id, type: "update" } });
+  if (!event) { res.status(404).json({ error: "Update not found" }); return; }
+  const { data, error } = details(req.body);
+  if (error) { res.status(400).json({ error }); return; }
+  await prisma.$transaction([
+    prisma.claim.update({ where: { id: res.locals.claim.id }, data }),
+    // The extracted values stay as they were; what the user confirmed is stored beside them.
+    prisma.claimEvent.update({ where: { id: event.id }, data: { data: { ...(event.data as object), confirmed: data } } }),
+  ]);
+  res.sendStatus(204);
+}, "Failed to confirm update"));
+
+router.post("/:claimId/archive", asyncHandler(async (req, res) => {
+  const archived = req.body?.archived !== false;
+  await prisma.claim.update({
+    where: { id: res.locals.claim.id },
+    data: { archivedAt: archived ? new Date() : null, events: { create: { type: "edit", summary: archived ? "Claim archived" : "Claim restored", data: { source: "user" } } } },
+  });
+  res.sendStatus(204);
+}, "Failed to archive claim"));
+
+/** Permanent removal is a second, deliberate step after archiving. */
+router.delete("/:claimId", asyncHandler(async (_req, res) => {
+  const claim = res.locals.claim;
+  if (!claim.archivedAt) { res.status(409).json({ error: "Archive the claim before deleting it" }); return; }
+  await prisma.$transaction([
+    prisma.contactFile.deleteMany({ where: { claimId: claim.id } }),
+    prisma.claim.delete({ where: { id: claim.id } }),
+  ]);
+  res.sendStatus(204);
+}, "Failed to delete claim"));
+
+router.get("/:claimId/documents/:fileId", asyncHandler(async (req, res) => {
+  const file = await prisma.contactFile.findFirst({ where: { id: String(req.params.fileId), claimId: res.locals.claim.id, ownerId: req.userId! } });
+  if (!file) { res.status(404).json({ error: "File not found" }); return; }
+  res.set({ "Content-Type": file.mimeType, "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.filename)}`, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store" });
+  res.end(Buffer.from(file.data));
+}, "Failed to download file"));
+
+router.post("/:claimId/documents", upload.single("file"), asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  const check = checkUpload(req.file);
+  if (!check.ok) { res.status(check.status).json({ error: check.error }); return; }
+  if (!READABLE_MIME.includes(check.mimeType) && check.mimeType !== DOCX) {
+    res.status(400).json({ error: "Use PDF, Word (.docx), JPG, PNG, TXT or CSV" }); return;
+  }
+  if ((await prisma.contactFile.count({ where: { contactId: claim.contactId, ownerId: req.userId! } })) >= MAX_FILES_PER_CONTACT) {
+    res.status(400).json({ error: `File limit reached (${MAX_FILES_PER_CONTACT} per insurer)` }); return;
+  }
+  await prisma.contactFile.create({
+    data: { ownerId: req.userId!, contactId: claim.contactId, claimId: claim.id, filename: check.filename, mimeType: check.mimeType, size: req.file!.size, data: new Uint8Array(req.file!.buffer) },
+  });
+  res.sendStatus(201);
+}, "Failed to upload file"));
+
+router.delete("/:claimId/documents/:fileId", asyncHandler(async (req, res) => {
+  const file = await prisma.contactFile.findFirst({ where: { id: String(req.params.fileId), claimId: res.locals.claim.id }, select: { id: true, filename: true } });
+  if (!file) { res.status(404).json({ error: "File not found" }); return; }
+  await prisma.$transaction([
+    prisma.contactFile.delete({ where: { id: file.id } }),
+    prisma.claimEvent.create({ data: { claimId: res.locals.claim.id, type: "edit", summary: `You deleted ${file.filename}`, data: { source: "user" } } }),
+  ]);
+  res.sendStatus(204);
+}, "Failed to delete file"));
+
+router.post("/:claimId/analyze", limit("analyze", 10), asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) { res.status(503).json({ error: "GEMINI_API_KEY is not set" }); return; }
+
+  const files = await prisma.contactFile.findMany({
+    where: { ownerId: req.userId!, claimId: claim.id },
+    orderBy: { createdAt: "desc" },
+  });
+  let total = 0;
+  const used: typeof files = [];
+  const skipped: string[] = [];
+  for (const f of files) {
+    if ((READABLE_MIME.includes(f.mimeType) || f.mimeType === DOCX) && total + f.size <= MAX_TOTAL_BYTES) {
+      used.push(f);
+      total += f.size;
+    } else skipped.push(f.filename);
+  }
+  if (used.length === 0) { res.status(400).json({ error: "Upload a PDF, Word (.docx), image, TXT or CSV first" }); return; }
+
+  const result = await new GoogleGenAI({ apiKey }).models.generateContent({
+    model: process.env.GEMINI_ANALYSIS_MODEL ?? "gemini-flash-latest",
+    contents: [{
+      role: "user",
+      parts: (await Promise.all(used.map(async (f) => [
+        { text: `File: ${f.filename}` },
+        f.mimeType === DOCX
+          ? { text: (await mammoth.extractRawText({ buffer: Buffer.from(f.data) })).value }
+          : { inlineData: { mimeType: f.mimeType, data: Buffer.from(f.data).toString("base64") } },
+      ]))).flat(),
+    }],
+    config: { systemInstruction: CLAIM_PROMPT, responseMimeType: "application/json", temperature: 0.1 },
+  });
+  const sources = await Promise.all(used.map(async (f) => ({
+    name: f.filename,
+    mimeType: f.mimeType,
+    text: f.mimeType === DOCX ? (await mammoth.extractRawText({ buffer: Buffer.from(f.data) })).value
+      : f.mimeType.startsWith("text/") ? Buffer.from(f.data).toString("utf8") : null,
+  })));
+  const analysis = verifySources(parseClaimAnalysis(result.text ?? ""), result.text ?? "", sources);
+
+  await prisma.claim.update({
+    where: { id: claim.id },
+    data: {
+      analysis: { ...analysis, skipped } as object,
+      claimAmount: claim.claimAmount ?? analysis.claimedAmount,
+      events: { create: { type: "analysis", summary: "Documents analysed", data: { source: "document analysis", files: used.map((f) => f.filename) } } },
+    },
+  });
+  res.json({ analysis, skipped });
+}, "Failed to analyze claim"));
+
+router.post("/:claimId/calls", limit("call", 5), asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  const to = normalizePhone(req.body?.phone);
+  if (!to) { res.status(400).json({ error: "Enter the number as +countrycode, e.g. +14155550123" }); return; }
+  const ivr = String(req.body?.ivr ?? "").trim();
+  if (!/^[0-9*#w]{0,64}$/.test(ivr)) { res.status(400).json({ error: "Menu keys may use 0-9, *, # and w (half-second pause)" }); return; }
+  const language = Object.hasOwn(LANGUAGES, req.body?.language) ? String(req.body.language) : undefined;
+  if (claim.archivedAt) { res.status(409).json({ error: "Restore the claim first" }); return; }
+  try {
+    const sid = await dialContact(req.userId!, claim.contactId, to, claim.id, { ivr, language });
+    await recordCallStatus(claim.id, sid, "queued").catch((err) => logger.error({ err, sid }, "call placed but not recorded"));
+    res.json({ sid });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "Call failed" });
+  }
+}, "Failed to place call"));
+
+export default router;
