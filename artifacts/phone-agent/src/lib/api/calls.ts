@@ -1,5 +1,26 @@
 import { API_BASE_URL, apiFetch } from './shared';
 
+export type Message = {
+  id: string;
+  role: string;
+  content: string;
+  time: string;
+  pending: boolean;
+  createdAt: string;
+  updatedAt: string;
+  conversationId: string;
+  callId?: string | null;
+  speaker?: 'business' | 'agent';
+  speakerName?: string;
+};
+
+/** Get the transcript messages for a specific call. */
+export const fetchCallMessages = async (callId: string): Promise<Message[]> => {
+  const response = await apiFetch(`${API_BASE_URL}/calls/${callId}/messages`);
+  if (!response.ok) throw new Error('Failed to fetch call messages');
+  return response.json();
+};
+
 // ─── Call API helpers ─────────────────────────────────────────────────────────
 
 export type CallStatus =

@@ -8,7 +8,6 @@ import { logger } from "./lib/logger";
 import { requireTestModeOrExit } from "./lib/testMode";
 import { sweepStaleConversations } from "./services/taskExtraction";
 import { attachVoiceStreams } from "./services/voice";
-import { startCalendarSync } from "./services/calendarSync";
 import { startCallScheduler } from "./services/callScheduler";
 import type { Server } from "http";
 
@@ -57,11 +56,9 @@ const server = app.listen(port, () => {
   // a restart killing their in-flight debounce timers.
   void sweepStaleConversations();
 
-  // Start Google Calendar sync polling
-  startCalendarSync();
-
-  // Start the call-due scheduler ("agent") — watches task due dates and
-  // notifies connected browser tabs when it's time to call a contact.
+  // Start the call-due scheduler — watches scheduled follow-up calls
+  // (e.g. claim call-backs) and notifies connected browser tabs when it's
+  // time to call a contact.
   startCallScheduler();
 }) as Server;
 

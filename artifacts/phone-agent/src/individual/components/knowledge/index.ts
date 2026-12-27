@@ -1,1 +1,0 @@
-export { KnowledgeBoardPanel } from './KnowledgeBoardPanel';

@@ -1,28 +1,41 @@
-# phonecall-agent
+# ClaimMate
 
-## Individuals and businesses
+A single-user AI insurance claims assistant. One policyholder account manages claims,
+insurers, policy documents and call transcripts; an AI voice agent (Gemini Live + Twilio)
+makes outbound calls to insurers on the user's behalf.
 
-The app supports two account roles with separate frontends and API surfaces:
+## Product model
 
-| Role | Account type | Frontend | API access | AI behavior |
-|------|-------------|----------|------------|-------------|
-| Individual | `isService: false` | Full app (Calls, Contacts, History, Calendar, Tasks) | All endpoints except `/api/business/*` | AI represents the individual and speaks for them in both call directions |
-| Business | `isService: true` | Calls + Contacts only | `/api/business/*` endpoints only | No AI — the business human speaks directly to the individual's AI agent |
+- **User** — a single policyholder account, created via Google sign-in. All users are
+  individuals; there is no business/service-provider role.
+- **Insurer contacts** — records the user creates manually (name, phone, email,
+  department). Insurers never register or log in; `POST /api/contacts` creates them.
+  These are stored as locally owned `Account` rows with `isService: true` so they stay
+  distinguishable from login accounts (`isService: false`, `ownerId: null`).
+- **Claims** — the central unit. Each claim links an insurer contact, policy documents,
+  AI analysis (missing documents, rejection analysis, settlement comparison, appeal
+  drafts), a timeline of events, and call transcripts. AI-proposed claim updates
+  require human approval.
 
-### Hard limitations
+## Architecture
 
-- Calls are strictly individual ↔ business; same-role calls are rejected.
-- Individuals can only add/search business contacts (no fallback across account types).
-- Businesses can only add/search individual contacts.
-- Individuals cannot access `/api/business/*` (403 Forbidden).
-- Businesses cannot access individual-only APIs (403 Forbidden).
-- Browser test calls are blocked for business accounts.
-- The AI agent always represents the individual, never the business.
-- On calls, the individual observes the transcript without speaking; the business human speaks to the individual's AI agent.
+- `artifacts/api-server` — Express + Prisma API. Routes: `auth`, `claims`, `calls`,
+  `contacts`, `contactFiles`, `outbound` (public opt-out links), `twilioWebhooks`,
+  `health`.
+- `artifacts/phone-agent` — React + Vite frontend. `IndividualApp` is the only app;
+  routes are `/claims`, `/claims/:id`, `/calls`, `/contacts`, `/contacts/:id`.
+- `prisma/` — schema and migrations at the repo root.
 
-### Call party resolution
+## Removed from the original phone-agent codebase
 
-The `Call` model includes `individualId`, `businessId`, and `initiatedBy` fields to track call parties and direction. Existing calls are backfilled by migration where possible; calls with unresolved parties remain nullable and are rejected by the voice socket.
+Business accounts and dashboards, role selection, Google Calendar booking, generic
+tasks/calendar/knowledge/questions/personal-assistant features, agent autonomy
+settings, intro calls, business hours/closures, WhatsApp/Resend fallback messaging
+(config only — legacy service code remains but is inert without env vars), push
+notification subscriptions, and the `calendar.events` Google OAuth scope.
+
+Shared call infrastructure (Conversation/Message models, transcripts, consent and
+AI-disclosure handling) is intentionally preserved — the voice pipeline depends on it.
 
 ## Running Tests
 
@@ -41,36 +54,6 @@ Tests run against a real PostgreSQL database. All commands from the **repo root*
 `vitest.setup.ts` refuses to run unless `TEST_DATABASE_URL` is set and its database name ends in `_test`,
 and it overrides `DATABASE_URL` with it, so tests can never touch your dev or prod database.
 
-## Agent mode (individuals only)
-
-Individual accounts have an **Agent mode** switch (Preferences, `GET/PATCH /api/user/agent-mode`, default off).
-When on, the individual's AI agent acts without the owner doing anything:
-
-- **Sends:** when a call task is due (including ones created from Google Calendar), the scheduler dials the linked business itself. With it off, the owner only gets a "call due" notification.
-- **Receives:** incoming business calls are answered immediately (no ring), even while the owner is offline.
-- **During the call:** the agent never waits for the owner. `ask_user` returns `USER_UNAVAILABLE` at once; the question is saved for the owner and the call ends with outcome `needs_user`.
-
-Business accounts cannot use agent mode (403). The business side of every call is still a human using the app.
-`CALL_SCHEDULER_AUTO_DIAL=0` disables agent-placed calls for everyone.
-
-**Note:** The legacy `PATCH /api/user/agent-auto-answer` endpoint is deprecated but kept for backward compatibility. It now redirects to the new `agentMode` field.
-
-### Owner Autonomy (Standing Rules & Handoff)
-
-When agent mode is on, owners can configure **standing rules** that guide the agent's behavior without waiting for questions:
-
-- **Approval rules:** Define when the agent should ask, deny, or handoff for scheduling, money, personal info, or commitments
-- **Live handoff:** The agent can request the owner to join a live call when stakes are high (payments, identity checks, insisted requests)
-- **Lessons:** The system learns from past calls and suggests improvements for future autonomous behavior
-- **Quality scoring:** Each autonomous call is scored (1-100) based on outcome, duration, and resolution
-- **Digest:** Owners receive a daily summary of autonomous calls (configurable hour, can be disabled)
-
-These features are managed via:
-- `GET/POST/PUT/DELETE /api/agent/rules` - CRUD for approval rules
-- `GET/PUT /api/agent/settings` - Digest configuration
-- `GET /api/agent/lessons` - View learned lessons
-- Preferences UI includes "Standing Rules" section when agent mode is enabled
-
 ## Settings
 
 ### Scheduler Configuration
@@ -79,79 +62,26 @@ These features are managed via:
 - `SCHEDULER_MAX_ATTEMPTS` (default: 3) - Maximum number of retry attempts for a task notification
 - `SCHEDULER_CLAIM_TTL_MS` (default: 300000) - Time in milliseconds after which a stuck claim is released (5 minutes)
 - `CALL_SCHEDULER_POLL_MS` (default: 30000) - Poll interval in milliseconds for the call scheduler (30 seconds)
+- `CALL_SCHEDULER_AUTO_DIAL` (default on) - Set to `0` to stop agent-placed calls globally
 
 ### Timezone Settings
 
 - `DEFAULT_TIMEZONE` (default: Asia/Kolkata) - Default timezone for date/time resolution when user timezone is not set
 
-### Business Hours
-
-Business hours can be set on contacts to control when the scheduler attempts to call them. The format is a JSON object with the following structure:
-
-```json
-{
-  "days": [1, 2, 3, 4, 5],
-  "start": 9,
-  "end": 17,
-  "tz": "Asia/Kolkata"
-}
-```
-
-- `days`: Array of day numbers (0 = Sunday, 1 = Monday, ..., 6 = Saturday)
-- `start`: Start hour in 24-hour format (0-23)
-- `end`: End hour in 24-hour format (0-24, exclusive)
-- `tz`: Timezone string (optional, defaults to contact's timezone or DEFAULT_TIMEZONE)
-
-Example: `{"days":[1,2,3,4,5],"start":9,"end":17,"tz":"Asia/Kolkata"}` means Monday through Friday, 9 AM to 5 PM IST.
-
-## Fallback messages
-
-When the agent cannot get through, the owner and (optionally) the business are told.
-
-| Situation | Owner | Business |
-|---|---|---|
-| Attempts used up, or the final call rings out unanswered | Open tabs, then web push, then **email** (Preferences: "Email me when I can't be reached") | Only if the agent made the call **and** the contact has "Message if unreachable" on |
-| Owner was asked to call and did not | Same as above | Never |
-
-Business messages try **email** (needs `contactEmail`), then **WhatsApp** (needs a phone number in
-international format plus the `WHATSAPP_*` variables). The first channel that delivers wins.
-
-Safety rules, all enforced in `services/outbound`:
-- Off by default; opt-in per contact. The toggle cannot be enabled with no usable channel.
-- At most one message per task and two per contact in any 24 hours.
-- The text contains only your display name, the contact's name and the task title.
-- Every message carries a signed opt-out link (`/api/outbound/opt-out`, also one-click `List-Unsubscribe`). With no `APP_URL` nothing is sent.
-- Every attempt (sent or failed) is stored in `OutboundMessage`.
-- Replies go to your login email (`Reply-To`), which therefore becomes visible to the business.
-
-Inbound email handling (`/api/emails`) is not part of this codebase.
-
 ## Environment Variables
 
-### API Keys
+See `.env.example` for the full list. Required for core functionality:
 
-- `GEMINI_API_KEY` - Google Gemini API key for voice processing and all orchestrator text calls (task/knowledge extraction, post-call escalation, topic classification/summaries, demo chat)
-- `GEMINI_LIVE_MODEL` - Model to use for live voice calls
-- `GEMINI_TEXT_MODEL` - (optional) Gemini model for orchestrator text calls; defaults to `gemini-3.5-flash-lite`
-- `GEMINI_TEXT_FALLBACK_MODEL` - (optional) model used when `GEMINI_TEXT_MODEL` is rejected; defaults to `gemini-3.5-flash`
-- `GEMINI_TEXT_BASE_URL` - (optional) OpenAI-compatible Gemini base URL; defaults to `https://generativelanguage.googleapis.com/v1beta/openai`
-- `LOG_LLM_RAW` - (optional) set to `1` to log a truncated preview of an unparseable extraction response at debug level; off by default because it is derived from call transcripts
+- `DATABASE_URL` / `TEST_DATABASE_URL` - PostgreSQL
+- `JWT_SECRET` - session tokens
+- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` - Google sign-in (no Calendar scope)
+- `GEMINI_API_KEY` (+ optional `GEMINI_LIVE_MODEL`, `GEMINI_ANALYSIS_MODEL`, `GEMINI_TEXT_*`)
+- `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_FROM_NUMBER` - outbound calling
+- `PUBLIC_BASE_URL` - public https URL of the API (Twilio webhooks + voice streaming)
+- `TWILIO_ALLOWED_NUMBERS` - dial allowlist; keep it restrictive until a per-user
+  destination policy replaces it
+- `TWILIO_OWNER_NUMBER` - handoff destination
 
-### Google Calendar
-
-- `GOOGLE_CLIENT_ID` - Google OAuth client ID
-- `GOOGLE_CLIENT_SECRET` - Google OAuth client secret
-- `GOOGLE_REDIRECT_URI` - Google OAuth redirect URI
-- `GOOGLE_CALENDAR_ID` - Google Calendar ID to sync tasks to
-
-### Push Notifications
-
-- `VAPID_PUBLIC_KEY` - VAPID public key for web push
-- `VAPID_PRIVATE_KEY` - VAPID private key for web push
-- `VAPID_SUBJECT` - VAPID subject (contact email)
-
-### Other
-
-- `ASK_USER_TIMEOUT_MS` (default: 45000) - Timeout in milliseconds for user response during calls
-- `PUBLIC_WS_URL` - Public WebSocket URL for the frontend
-# twillio-voice-ai
+Optional/legacy (inert unless configured): `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`,
+`DEFAULT_COUNTRY_CODE`, `WHATSAPP_*` — these only power the old fallback-messaging
+path that ClaimMate no longer exposes in the UI.

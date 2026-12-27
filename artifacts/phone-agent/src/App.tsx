@@ -7,12 +7,10 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import NotFound from '@/pages/not-found';
 import { LoginPage } from '@/pages/LoginPage';
 import { SignupPage } from '@/pages/SignupPage';
-import { RolePage } from '@/pages/RolePage';
 import { AuthProvider } from '@/context/AuthContext';
 import { useAuth } from '@/hooks/useAuth';
 
 const IndividualApp = lazy(() => import('@/individual/IndividualApp'));
-const BusinessApp = lazy(() => import('@/business/BusinessApp'));
 
 const queryClient = new QueryClient();
 
@@ -26,15 +24,11 @@ function Spinner() {
 
 /**
  * The backend redirects to "/" after OAuth.
- * - "/?setup=1"  → brand-new account → send to /role to pick a role
- * - Signed in + needsRoleSetup → also send to /role (e.g. page refresh mid-setup)
- * - Signed in + role already set → send to /contacts (individual) or /calls (business)
- * - Not signed in → send to /login (preserving ?auth-error if present)
+ * Signed-in users go straight to their claims; everyone else to /login.
  */
 function RootRedirect() {
-  const { isSigned, loading, user } = useAuth();
+  const { isSigned, loading } = useAuth();
   const search = window.location.search;
-  const isSetup = new URLSearchParams(search).get('setup') === '1';
 
   if (loading) {
     return <Spinner />;
@@ -42,15 +36,11 @@ function RootRedirect() {
 
   if (!isSigned) return <Redirect to={`/login${search}`} />;
 
-  // New account coming straight from OAuth callback
-  if (isSetup || user?.needsRoleSetup) return <Redirect to="/role" />;
-
-  // Signed in with role set - redirect to appropriate app
-  return <Redirect to={user?.isService ? "/calls" : "/contacts"} />;
+  return <Redirect to="/claims" />;
 }
 
 function SignedInApp() {
-  const { isSigned, loading, user } = useAuth();
+  const { isSigned, loading } = useAuth();
 
   if (loading) {
     return <Spinner />;
@@ -62,7 +52,7 @@ function SignedInApp() {
 
   return (
     <Suspense fallback={<Spinner />}>
-      {user?.isService ? <BusinessApp /> : <IndividualApp />}
+      <IndividualApp />
     </Suspense>
   );
 }
@@ -77,7 +67,6 @@ export default function App() {
               <Switch>
                 <Route path="/login"    component={LoginPage} />
                 <Route path="/signup"   component={SignupPage} />
-                <Route path="/role"     component={RolePage} />
                 <Route path="/"         component={RootRedirect} />
                 <Route component={SignedInApp} />
               </Switch>

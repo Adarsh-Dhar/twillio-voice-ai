@@ -3,8 +3,6 @@ import { X } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
 import { apiFetch } from '@/lib/api/shared';
-import { usePushSubscription } from '@/individual/hooks/usePushSubscription';
-import { AgentAutonomySettings } from './AgentAutonomySettings';
 
 type Pref = { id: string; label: string; description: string; enabled: boolean };
 
@@ -35,19 +33,16 @@ export function Preferences({ onClose }: { onClose: () => void }) {
   const [timezone, setTimezone] = useState<string>(browserTimezone);
   const [quietHoursStart, setQuietHoursStart] = useState<number | null>(null);
   const [quietHoursEnd, setQuietHoursEnd] = useState<number | null>(null);
-  const [agentMode, setAgentMode] = useState(false);
-  const [emailFallback, setEmailFallback] = useState(true);
   const [declineDelayMin, setDeclineDelayMin] = useState(30);
   const [declineMaxRetries, setDeclineMaxRetries] = useState(2);
   const [ownerResponseTimeoutSec, setOwnerResponseTimeoutSec] = useState(60);
-  const { permission, subscribe } = usePushSubscription();
 
   const toggle = (id: string) =>
     setPrefs((prev) =>
       prev.map((p) => (p.id === id ? { ...p, enabled: !p.enabled } : p)),
     );
 
-  // Load user's timezone and quiet hours on mount
+  // Load user's timezone and call preferences on mount
   useEffect(() => {
     apiFetch('/api/user/timezone')
       .then((res) => res.json())
@@ -71,13 +66,6 @@ export function Preferences({ onClose }: { onClose: () => void }) {
         setTimezone(browserTimezone);
       });
 
-    apiFetch('/api/user/agent-mode')
-      .then((res) => res.json())
-      .then((data) => setAgentMode(data.enabled === true))
-      .catch(() => {
-        // Default to off
-      });
-
     apiFetch('/api/user/quiet-hours')
       .then((res) => res.json())
       .then((data) => {
@@ -86,13 +74,6 @@ export function Preferences({ onClose }: { onClose: () => void }) {
       })
       .catch(() => {
         // Default to no quiet hours
-      });
-
-    apiFetch('/api/user/email-fallback')
-      .then((res) => res.json())
-      .then((data) => setEmailFallback(data.enabled ?? true))
-      .catch(() => {
-        // Default to enabled
       });
 
     apiFetch('/api/user/decline-retry')
@@ -149,22 +130,10 @@ export function Preferences({ onClose }: { onClose: () => void }) {
         body: JSON.stringify({ quietHoursStart, quietHoursEnd }),
       });
 
-      await apiFetch('/api/user/agent-mode', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: agentMode }),
-      });
-
       await apiFetch('/api/user/decline-retry', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ delayMin: declineDelayMin, maxRetries: declineMaxRetries }),
-      });
-
-      await apiFetch('/api/user/email-fallback', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: emailFallback }),
       });
 
       const concisePref = prefs.find((p) => p.id === 'concise');
@@ -197,7 +166,7 @@ export function Preferences({ onClose }: { onClose: () => void }) {
       <div className="w-full max-w-md rounded-2xl border border-[hsl(var(--card-border))] bg-[hsl(var(--card))] shadow-xl flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="px-6 pt-6 pb-4 flex items-center justify-between flex-shrink-0">
-          <h2 className="text-lg font-bold">Your preferences</h2>
+          <h2 className="text-lg font-bold">Settings</h2>
           <button
             type="button"
             data-testid="button-close-preferences"
@@ -211,8 +180,7 @@ export function Preferences({ onClose }: { onClose: () => void }) {
         {/* Scrollable content area */}
         <div className="flex-1 overflow-y-auto px-6">
           <p className="mb-5 text-sm text-[hsl(var(--muted-foreground))]">
-            I'll help you think things through and keep the next step clear. I'm your
-            personal admin assistant, ready to help with everyday tasks.
+            ClaimMate calls your insurers on your behalf. These settings control how it talks and when it tries again.
           </p>
 
           {/* Toggle rows */}
@@ -242,72 +210,47 @@ export function Preferences({ onClose }: { onClose: () => void }) {
             ))}
           </div>
 
-          {/* Agent mode (master switch) */}
-          <div className="mt-4 flex items-center justify-between gap-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3">
-            <div className="flex-1">
-              <Label htmlFor="pref-agent-mode" className="cursor-pointer text-sm font-medium leading-none">
-                Agent mode
-              </Label>
-              <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-                Your AI agent places your scheduled calls and answers business calls for you, with no action from you,
-                even when you're offline. You can still watch live and review every transcript. Turn off to be
-                asked first (you get a notification when a call is due and calls ring for you).
-              </p>
-            </div>
-            <Switch
-              id="pref-agent-mode"
-              data-testid="switch-agent-mode"
-              checked={agentMode}
-              onCheckedChange={setAgentMode}
-            />
-          </div>
-
-          {/* Standing rules, agent summary and learned lessons (agent mode) */}
-          {agentMode && <AgentAutonomySettings />}
-
-          {/* When a business rejects the agent's call */}
-          {agentMode && (
-            <div className="mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3" data-testid="decline-retry-settings">
-              <Label className="text-sm font-medium leading-none">If a business rejects the call</Label>
-              <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-                Your agent waits, calls again, and after the last recall stops and tells you the business is not responding.
-              </p>
-              <div className="mt-2 flex gap-2">
-                <div className="flex-1">
-                  <Label htmlFor="decline-delay" className="text-xs">Call again after</Label>
-                  <select
-                    id="decline-delay"
-                    value={declineDelayMin}
-                    onChange={(e) => setDeclineDelayMin(parseInt(e.target.value))}
-                    className="w-full rounded-lg border border-[hsl(var(--border))] bg-background px-3 py-2 text-sm outline-none focus:border-[hsl(var(--primary))]"
-                  >
-                    {[
-                      [5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'],
-                      [120, '2 hours'], [240, '4 hours'], [480, '8 hours'], [1440, '1 day'],
-                    ].map(([m, label]) => (
-                      <option key={m} value={m}>{label}</option>
-                    ))}
-                    {![5, 15, 30, 60, 120, 240, 480, 1440].includes(declineDelayMin) && (
-                      <option value={declineDelayMin}>{declineDelayMin} minutes</option>
-                    )}
-                  </select>
-                </div>
-                <div className="flex-1">
-                  <Label htmlFor="decline-retries" className="text-xs">Recall up to</Label>
-                  <select
-                    id="decline-retries"
-                    value={declineMaxRetries}
-                    onChange={(e) => setDeclineMaxRetries(parseInt(e.target.value))}
-                    className="w-full rounded-lg border border-[hsl(var(--border))] bg-background px-3 py-2 text-sm outline-none focus:border-[hsl(var(--primary))]"
-                  >
-                    {[0, 1, 2, 3, 4, 5, 10].map((n) => (
-                      <option key={n} value={n}>{n === 0 ? 'Never recall' : `${n} time${n === 1 ? '' : 's'}`}</option>
-                    ))}
-                  </select>
-                </div>
+          {/* When an insurer rejects the call */}
+          <div className="mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3" data-testid="decline-retry-settings">
+            <Label className="text-sm font-medium leading-none">If the insurer doesn't pick up</Label>
+            <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              ClaimMate waits, calls again, and after the last recall stops and tells you the insurer is not responding.
+            </p>
+            <div className="mt-2 flex gap-2">
+              <div className="flex-1">
+                <Label htmlFor="decline-delay" className="text-xs">Call again after</Label>
+                <select
+                  id="decline-delay"
+                  value={declineDelayMin}
+                  onChange={(e) => setDeclineDelayMin(parseInt(e.target.value))}
+                  className="w-full rounded-lg border border-[hsl(var(--border))] bg-background px-3 py-2 text-sm outline-none focus:border-[hsl(var(--primary))]"
+                >
+                  {[
+                    [5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'],
+                    [120, '2 hours'], [240, '4 hours'], [480, '8 hours'], [1440, '1 day'],
+                  ].map(([m, label]) => (
+                    <option key={m} value={m}>{label}</option>
+                  ))}
+                  {![5, 15, 30, 60, 120, 240, 480, 1440].includes(declineDelayMin) && (
+                    <option value={declineDelayMin}>{declineDelayMin} minutes</option>
+                  )}
+                </select>
+              </div>
+              <div className="flex-1">
+                <Label htmlFor="decline-retries" className="text-xs">Recall up to</Label>
+                <select
+                  id="decline-retries"
+                  value={declineMaxRetries}
+                  onChange={(e) => setDeclineMaxRetries(parseInt(e.target.value))}
+                  className="w-full rounded-lg border border-[hsl(var(--border))] bg-background px-3 py-2 text-sm outline-none focus:border-[hsl(var(--primary))]"
+                >
+                  {[0, 1, 2, 3, 4, 5, 10].map((n) => (
+                    <option key={n} value={n}>{n === 0 ? 'Never recall' : `${n} time${n === 1 ? '' : 's'}`}</option>
+                  ))}
+                </select>
               </div>
             </div>
-          )}
+          </div>
 
           {/* Timezone selector */}
           <div className="mt-6 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3">
@@ -315,7 +258,7 @@ export function Preferences({ onClose }: { onClose: () => void }) {
               Timezone
             </Label>
             <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              Used for date/time resolution in calls and task extraction
+              Used for date/time resolution in calls
             </p>
             <select
               id="timezone"
@@ -390,40 +333,6 @@ export function Preferences({ onClose }: { onClose: () => void }) {
               <span className="ml-2 text-xs text-[hsl(var(--muted-foreground))]">seconds</span>
             </div>
           </div>
-
-          {/* Push notification subscription */}
-          <div className="mt-6 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3">
-            <p className="text-sm font-medium">Push notifications</p>
-            <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              {permission === 'granted' ? 'Notifications enabled' : permission === 'denied' ? 'Notifications blocked' : 'Enable notifications'}
-            </p>
-            {permission !== 'granted' && (
-              <button
-                type="button"
-                onClick={() => subscribe()}
-                className="mt-2 rounded-lg bg-[#2854cc] px-4 py-2 text-xs font-bold text-white hover:bg-[#2148b4]"
-              >
-                Enable
-              </button>
-            )}
-          </div>
-
-          {/* Email fallback */}
-          <div className="mt-6 flex items-center justify-between gap-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3">
-            <div className="flex-1">
-              <Label htmlFor="pref-email-fallback" className="cursor-pointer text-sm font-medium leading-none">
-                Email fallback
-              </Label>
-              <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-                Send you an email when you're unreachable (no open tab and no push subscription). You can turn this off if you prefer notifications only.
-              </p>
-            </div>
-            <Switch
-              id="pref-email-fallback"
-              checked={emailFallback}
-              onCheckedChange={setEmailFallback}
-            />
-          </div>
         </div>
 
         {/* Fixed bottom section with Save button */}
@@ -434,7 +343,7 @@ export function Preferences({ onClose }: { onClose: () => void }) {
             onClick={handleSave}
             className="w-full rounded-xl bg-[#2854cc] py-3 text-sm font-bold text-white transition-all hover:-translate-y-0.5 hover:bg-[#2148b4] active:translate-y-0"
           >
-            Save preferences
+            Save settings
           </button>
         </div>
       </div>

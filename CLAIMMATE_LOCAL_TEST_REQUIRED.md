@@ -6,12 +6,16 @@ Code-only work stops here. Everything below needs your machine, credentials or a
 | Check | Result |
 |---|---|
 | Targeted claim, audio, Twilio, prompt and isolation tests (Prisma faked or unused) | 27 passed; the run still exits 1 with 3 unhandled errors because Prisma's engine is missing here |
-| API and frontend bundle builds | passed |
+| API and frontend bundle builds | passed (re-verified after ClaimMate refactor) |
 | All migration SQL on an empty PostgreSQL 16, via psql | applied |
-| Strict typecheck | FAILS: 29 API and 13 frontend errors, the same counts as the original code |
+| Strict typecheck | FAILS: pre-existing errors remain (frontend down to 1 in `TestCallWidget.tsx`; API count unchanged from original) |
+| `outboundRoutes.test.ts` after contact-route rewrite | 7 passed |
+| Full vitest suite | 361 passed / 24 failed / 1 skipped — failures are pre-existing service-level tests (callLifecycle, introCall, loopSweeper, reconcileTasks, extractionValidation, demoChatPrompt, hardening, callSchedulerFallback) untouched by this refactor |
 
 ## NOT RUN
-Full test suite, database-backed isolation, `prisma migrate deploy`, browser UI, Gemini live session, document analysis, Twilio call.
+Full database-backed suite against a live test DB, `prisma migrate deploy`, browser UI,
+signup/login flow, manual insurer creation, claim creation, document upload/analysis,
+Gemini live session, Twilio call, transcript persistence.
 
 ## Credentials (in `.env`, never in chat or Git)
 `DATABASE_URL`, `TEST_DATABASE_URL` (name ends `_test`), `JWT_SECRET`, `GEMINI_API_KEY`, `GEMINI_LIVE_MODEL`,

@@ -4,6 +4,12 @@ import { requireAuth } from './authMiddleware';
 
 export type AccountRole = 'individual' | 'business';
 
+// ClaimMate has a single user type: every login account is an individual
+// policyholder. `isService: true` rows are locally owned insurer/contact
+// records and can never authenticate, so 'business' can no longer occur
+// for a request authenticated by requireAuth — the type is kept only so
+// existing call-role plumbing keeps compiling.
+
 /**
  * Get the role of the authenticated account from the request.
  * Returns 'individual' if the account is not a service account (isService: false).
@@ -45,23 +51,4 @@ export const requireIndividual = (req: Request, res: Response, next: NextFunctio
   })().catch(next);
 };
 
-/**
- * Middleware to ensure the authenticated account is a business.
- * Returns 401 if not authenticated, 403 if the account is an individual.
- */
-export const requireBusiness = (req: Request, res: Response, next: NextFunction) => {
-  (async () => {
-    if (!req.user) {
-      res.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
 
-    const role = await getAccountRole(req);
-    if (role !== 'business') {
-      res.status(403).json({ error: 'Forbidden: business-only endpoint' });
-      return;
-    }
-
-    next();
-  })().catch(next);
-};

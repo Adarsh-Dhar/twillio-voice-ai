@@ -6,7 +6,6 @@ import { logger } from "../lib/logger";
 import { signToken } from "../lib/jwt";
 import { requireAuth } from "../lib/authMiddleware";
 import crypto from 'crypto';
-import { emailConfigured } from "../services/outbound/email";
 import { resolveDeclinePrefs, validateDeclinePrefs } from "../services/declinePolicy";
 
 const router: IRouter = Router();
@@ -43,11 +42,11 @@ router.get("/auth/google/login", asyncHandler(async (req, res) => {
   // the /role page, so we no longer need to encode it in the state string.
   const state = crypto.randomBytes(16).toString('hex');
 
+  // ClaimMate uses Google only for sign-in — no calendar or other scopes.
   const scopes = [
     "openid",
     "email",
     "profile",
-    "https://www.googleapis.com/auth/calendar.events",
   ];
 
   const authUrl = oauth2Client.generateAuthUrl({
@@ -122,19 +121,13 @@ router.get("/auth/google/callback", asyncHandler(async (req, res) => {
     // tokens.expiry_date is an absolute epoch-ms timestamp, not a duration.
     const expiryDate = new Date(tokens.expiry_date || Date.now() + 3600000);
 
-    // Check whether this Google identity already exists in the DB
-    const existingAccount = await prisma.account.findUnique({
-      where: { googleId: userInfo.id },
-    });
-    const isNewAccount = !existingAccount;
-
-    // Upsert the login account.
-    // New accounts get isService=false as a placeholder — the /role page sets the real value.
-    // Returning accounts keep their existing isService value unchanged.
+    // Upsert the login account. Every sign-in account is an individual
+    // ClaimMate user (isService: false); insurer contacts are separate
+    // locally owned rows and are never login accounts.
     const account = await prisma.account.upsert({
       where: { googleId: userInfo.id },
       create: {
-        isService:    false, // placeholder; overwritten immediately on /role
+        isService:    false,
         googleId:     userInfo.id,
         email:        userInfo.email,
         name:         userInfo.name ?? userInfo.email,
@@ -151,7 +144,6 @@ router.get("/auth/google/callback", asyncHandler(async (req, res) => {
         scope:        tokens.scope ?? "",
         name:         userInfo.name ?? userInfo.email,
         picture:      userInfo.picture,
-        // Do NOT update isService here — role changes go through PATCH /auth/role
       },
     });
 
@@ -184,10 +176,10 @@ router.get("/auth/google/callback", asyncHandler(async (req, res) => {
 
     logger.info(`Account authenticated: ${account.email}`);
 
-    // New accounts → role selection page; returning accounts → app
+    // New and returning accounts both land on "/" — the client redirects
+    // signed-in users straight to the claims dashboard.
     const frontendOrigin = process.env.FRONTEND_URL || (process.env.NODE_ENV === "development" ? "http://localhost:5173" : "");
-    const redirectBase = frontendOrigin.replace(/\/+$/, "");
-    res.redirect(isNewAccount ? `${redirectBase}/?setup=1` : `${redirectBase}/`);
+    res.redirect(`${frontendOrigin.replace(/\/+$/, "")}/`);
   } catch (error) {
     logger.error({ error }, "Failed to handle Google OAuth callback");
     const frontendOrigin = process.env.FRONTEND_URL || (process.env.NODE_ENV === "development" ? "http://localhost:5173" : "");
@@ -204,140 +196,6 @@ router.post("/auth/logout", asyncHandler(async (req, res) => {
   res.clearCookie('token_ws');
   res.json({ success: true });
 }, "Failed to logout"));
-
-// ---------------------------------------------------------------------------
-// GET /user/agent-auto-answer
-// PATCH /user/agent-auto-answer   Body: { enabled: boolean }
-// When enabled, the individual's AI agent answers incoming business calls itself
-// (no ring, works while the owner is offline). Individuals only.
-// ---------------------------------------------------------------------------
-router.get("/user/agent-auto-answer", requireAuth, asyncHandler(async (req, res) => {
-  const account = await prisma.account.findUnique({
-    where: { id: req.userId! },
-    select: { agentAutoAnswer: true },
-  });
-  if (!account) {
-    res.status(404).json({ error: "Account not found" });
-    return;
-  }
-  res.json({ enabled: account.agentAutoAnswer });
-}, "Failed to get agent auto-answer setting"));
-
-router.patch("/user/agent-auto-answer", requireAuth, asyncHandler(async (req, res) => {
-  const { enabled } = req.body;
-  if (typeof enabled !== "boolean") {
-    res.status(400).json({ error: "enabled must be a boolean" });
-    return;
-  }
-
-  const account = await prisma.account.findUnique({
-    where: { id: req.userId! },
-    select: { isService: true },
-  });
-  if (!account) {
-    res.status(404).json({ error: "Account not found" });
-    return;
-  }
-  if (account.isService) {
-    res.status(403).json({ error: "Only individual accounts have an AI agent that can auto-answer" });
-    return;
-  }
-
-  // DEPRECATED: Redirect to the new agent-mode field
-  // This old endpoint is kept for backward compatibility with older clients
-  await prisma.account.update({
-    where: { id: req.userId! },
-    data: { agentMode: enabled, agentAutoAnswer: enabled },
-  });
-  res.json({ enabled });
-}, "Failed to update agent auto-answer setting"));
-
-// ---------------------------------------------------------------------------
-// GET /user/agent-mode
-// PATCH /user/agent-mode   Body: { enabled: boolean }
-// Master switch for the individual's AI agent. When enabled the agent places scheduled calls
-// and answers incoming business calls on the owner's behalf, with no action from the owner.
-// Individuals only (business accounts get 403).
-// ---------------------------------------------------------------------------
-router.get("/user/agent-mode", requireAuth, asyncHandler(async (req, res) => {
-  const account = await prisma.account.findUnique({
-    where: { id: req.userId! },
-    select: { agentMode: true, isService: true },
-  });
-  if (!account) {
-    res.status(404).json({ error: "Account not found" });
-    return;
-  }
-  if (account.isService) {
-    res.status(403).json({ error: "Agent mode is only available to individual accounts" });
-    return;
-  }
-  res.json({ enabled: account.agentMode });
-}, "Failed to get agent mode"));
-
-router.patch("/user/agent-mode", requireAuth, asyncHandler(async (req, res) => {
-  const { enabled } = req.body;
-  if (typeof enabled !== "boolean") {
-    res.status(400).json({ error: "enabled must be a boolean" });
-    return;
-  }
-
-  const account = await prisma.account.findUnique({
-    where: { id: req.userId! },
-    select: { isService: true },
-  });
-  if (!account) {
-    res.status(404).json({ error: "Account not found" });
-    return;
-  }
-  if (account.isService) {
-    res.status(403).json({ error: "Agent mode is only available to individual accounts" });
-    return;
-  }
-
-  // agentAutoAnswer is kept in sync so anything still reading the old column behaves the same.
-  await prisma.account.update({
-    where: { id: req.userId! },
-    data: { agentMode: enabled, agentAutoAnswer: enabled },
-  });
-  res.json({ enabled });
-}, "Failed to update agent mode"));
-
-// ---------------------------------------------------------------------------
-// GET /user/email-fallback
-// PATCH /user/email-fallback   Body: { enabled: boolean }
-// When on (the default), the owner gets an email at their login address if neither an open tab nor
-// web push could be reached (call attempts exhausted, reminders). `canEmail` is false when the
-// account has no email address; `configured` is false when the server has no mail provider set up.
-// ---------------------------------------------------------------------------
-router.get("/user/email-fallback", requireAuth, asyncHandler(async (req, res) => {
-  const account = await prisma.account.findUnique({
-    where: { id: req.userId! },
-    select: { emailFallback: true, email: true },
-  });
-  if (!account) {
-    res.status(404).json({ error: "Account not found" });
-    return;
-  }
-  res.json({ enabled: account.emailFallback, canEmail: !!account.email, configured: emailConfigured() });
-}, "Failed to get email fallback setting"));
-
-router.patch("/user/email-fallback", requireAuth, asyncHandler(async (req, res) => {
-  const { enabled } = req.body;
-  if (typeof enabled !== "boolean") {
-    res.status(400).json({ error: "enabled must be a boolean" });
-    return;
-  }
-  const { count } = await prisma.account.updateMany({
-    where: { id: req.userId! },
-    data: { emailFallback: enabled },
-  });
-  if (count === 0) {
-    res.status(404).json({ error: "Account not found" });
-    return;
-  }
-  res.json({ enabled });
-}, "Failed to update email fallback setting"));
 
 // ---------------------------------------------------------------------------
 // GET /auth/me
@@ -364,115 +222,10 @@ router.get("/auth/me", requireAuth, asyncHandler(async (req, res) => {
     return;
   }
 
-  // needsRoleSetup: true when the account has never been through /role.
-  // An account that has completed /role will have isService explicitly set
-  // via PATCH /auth/role — we track this via a dedicated DB flag instead of
-  // inferring from contact count (which is now always zero on first login).
-  // For now we use the same heuristic but keyed only on whether the account
-  // was just created (ownerId is null and isService is the placeholder false).
-  // Simplest reliable signal: the account was created in the last 5 minutes
-  // and has isService=false with no contacts — i.e. it's brand new.
-  const isNewAccount = !account.isService &&
-    (new Date().getTime() - new Date(account.createdAt).getTime()) < 5 * 60 * 1000;
-  // But that's fragile. Better: store a roleSetAt timestamp. For now, use
-  // the /?setup=1 redirect from the callback as the gate and just expose
-  // needsRoleSetup as false for all existing accounts (they already have a role).
-  const needsRoleSetup = false;
-
-  res.json({ ...account, needsRoleSetup });
+  // There is no role-selection step anymore: every login account is an
+  // individual ClaimMate user. The field is kept for older clients.
+  res.json({ ...account, needsRoleSetup: false });
 }, "Failed to get current account"));
-
-// ---------------------------------------------------------------------------
-// PATCH /auth/role
-// Set the account's role (isService true/false) after the OAuth sign-up.
-// Body: { isService: boolean; name: string; description?: string }
-// ---------------------------------------------------------------------------
-router.patch("/auth/role", requireAuth, asyncHandler(async (req, res) => {
-  const { isService, name, description } = req.body;
-
-  if (typeof isService !== "boolean") {
-    res.status(400).json({ error: "isService must be a boolean" });
-    return;
-  }
-
-  if (typeof name !== "string" || name.trim().length === 0) {
-    res.status(400).json({ error: "name is required and must be a non-empty string" });
-    return;
-  }
-
-  if (isService && (typeof description !== "string" || description.trim().length === 0)) {
-    res.status(400).json({ error: "description is required for service accounts" });
-    return;
-  }
-
-  await prisma.account.update({
-    where: { id: req.userId! },
-    data:  { 
-      isService,
-      name: name.trim(),
-      description: isService ? description?.trim() : null,
-    },
-  });
-
-  res.json({ ok: true, isService });
-}, "Failed to set account role"));
-
-// ---------------------------------------------------------------------------
-// GET /auth/google/status
-// Returns whether the current account has a connected Google Calendar.
-// ---------------------------------------------------------------------------
-router.get("/auth/google/status", asyncHandler(async (req, res) => {
-  const token = req.cookies?.token;
-  if (!token) {
-    logger.debug("Google auth status: no token found");
-    res.json({ connected: false, hasAuth: false, expired: false });
-    return;
-  }
-
-  const { verifyToken } = await import("../lib/jwt");
-  const payload = verifyToken(token);
-  if (!payload) {
-    logger.debug("Google auth status: invalid token");
-    res.json({ connected: false, hasAuth: false, expired: false });
-    return;
-  }
-
-  // If the user has a valid session, they're connected to Google Calendar
-  // since we always request calendar.events scope during OAuth login
-  logger.debug({ userId: payload.userId }, "Google auth status: user is authenticated, calendar connected");
-  res.json({ connected: true, hasAuth: true, expired: false });
-}, "Failed to get Google auth status"));
-
-// ---------------------------------------------------------------------------
-// DELETE /auth/google
-// Clears the login account's stored Google Calendar tokens (disconnect calendar).
-// Does NOT log the account out — they keep their session cookie.
-// ---------------------------------------------------------------------------
-router.delete("/auth/google", asyncHandler(async (req, res) => {
-  const token = req.cookies?.token;
-  if (!token) {
-    res.status(401).json({ error: "Not authenticated" });
-    return;
-  }
-
-  const { verifyToken } = await import("../lib/jwt");
-  const payload = verifyToken(token);
-  if (!payload) {
-    res.status(401).json({ error: "Invalid session" });
-    return;
-  }
-
-  await prisma.account.update({
-    where: { id: payload.userId },
-    data: {
-      accessToken:  "",
-      refreshToken: "",
-      syncToken:    null,
-    },
-  });
-
-  res.json({ success: true });
-}, "Failed to disconnect Google Calendar"));
 
 // ---------------------------------------------------------------------------
 // GET /user/timezone
@@ -718,65 +471,5 @@ router.patch("/user/owner-response-timeout", requireAuth, asyncHandler(async (re
 
   res.json({ timeoutSec });
 }, "Failed to update owner response timeout"));
-
-// ---------------------------------------------------------------------------
-// GET /user/loop-settings
-// Get the user's follow-up memory window settings (optional/advanced)
-// ---------------------------------------------------------------------------
-router.get("/user/loop-settings", requireAuth, asyncHandler(async (req, res) => {
-  const account = await prisma.account.findUnique({
-    where: { id: req.userId! },
-    select: { loopCheckinGraceMin: true, loopExpireDays: true },
-  });
-
-  if (!account) {
-    res.status(404).json({ error: "Account not found" });
-    return;
-  }
-
-  res.json({
-    checkinGraceMin: account.loopCheckinGraceMin ?? 120,
-    expireDays: account.loopExpireDays ?? 14,
-  });
-}, "Failed to get loop settings"));
-
-// ---------------------------------------------------------------------------
-// PATCH /user/loop-settings
-// Update the user's follow-up memory window settings
-// Body: { checkinGraceMin?: number (30-720), expireDays?: number (1-90) }
-// ---------------------------------------------------------------------------
-router.patch("/user/loop-settings", requireAuth, asyncHandler(async (req, res) => {
-  const { checkinGraceMin, expireDays } = req.body;
-
-  const updateData: Record<string, number> = {};
-
-  if (typeof checkinGraceMin === "number") {
-    if (checkinGraceMin < 30 || checkinGraceMin > 720) {
-      res.status(400).json({ error: "checkinGraceMin must be between 30 and 720 minutes" });
-      return;
-    }
-    updateData.loopCheckinGraceMin = checkinGraceMin;
-  }
-
-  if (typeof expireDays === "number") {
-    if (expireDays < 1 || expireDays > 90) {
-      res.status(400).json({ error: "expireDays must be between 1 and 90 days" });
-      return;
-    }
-    updateData.loopExpireDays = expireDays;
-  }
-
-  if (Object.keys(updateData).length === 0) {
-    res.status(400).json({ error: "At least one field must be provided" });
-    return;
-  }
-
-  await prisma.account.update({
-    where: { id: req.userId! },
-    data: updateData,
-  });
-
-  res.json(updateData);
-}, "Failed to update loop settings"));
 
 export default router;

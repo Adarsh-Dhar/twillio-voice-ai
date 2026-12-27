@@ -1,4 +1,4 @@
-import { MessageCircle, Sparkles, Shield, Calendar } from 'lucide-react';
+import { MessageCircle, Sparkles, Shield, PhoneCall } from 'lucide-react';
 import { Link } from 'wouter';
 import { API_BASE_URL } from '@/lib/api/shared';
 
@@ -9,9 +9,9 @@ const perks = [
     description: 'Every call is transcribed and summarized automatically.',
   },
   {
-    icon: <Calendar size={15} />,
-    title: 'Google Calendar sync',
-    description: 'Tasks extracted from calls land straight in your calendar.',
+    icon: <PhoneCall size={15} />,
+    title: 'AI calls your insurer',
+    description: 'ClaimMate phones the insurer, asks the questions, and logs the transcript.',
   },
   {
     icon: <Shield size={15} />,
@@ -61,7 +61,7 @@ export function SignupPage() {
           </button>
 
           <p className="mt-4 text-center text-[11px] text-muted-foreground">
-            You'll choose your account type right after sign-in.
+            You'll land on your claims dashboard right after sign-in.
           </p>
         </div>
 

@@ -49,7 +49,6 @@ afterAll(async () => {
 describe("opt-out route (public)", () => {
   it("GET shows a confirmation and changes nothing", async () => {
     const t = signOptOutToken(contact.id)!;
-    prisma.account.findUnique.mockResolvedValueOnce({ id: contact.id, allowFallbackMessage: true } as any);
     const r = await fetch(`${base}/outbound/opt-out?t=${t}`);
     expect(r.status).toBe(200);
     expect(await r.text()).toContain(`action="/api/outbound/opt-out?t=${t}"`);
@@ -63,44 +62,27 @@ describe("opt-out route (public)", () => {
   });
   it("POST (also the one-click form) opts the contact out", async () => {
     const t = signOptOutToken(contact.id)!;
-    prisma.account.findUnique.mockResolvedValueOnce({ id: contact.id, allowFallbackMessage: true } as any);
-    prisma.account.update.mockResolvedValueOnce({ id: contact.id, allowFallbackMessage: false } as any);
     const r = await fetch(`${base}/outbound/opt-out?t=${t}`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "List-Unsubscribe=One-Click" });
     expect(r.status).toBe(200);
   });
   it("answers the same for a deleted contact", async () => {
-    prisma.account.findUnique.mockResolvedValueOnce(null);
     const r = await fetch(`${base}/outbound/opt-out?t=${signOptOutToken("gone")!}`, { method: "POST" });
     expect(r.status).toBe(200);
   });
 });
 
-describe("PATCH /user/email-fallback", () => {
-  it("requires auth, validates, and persists", async () => {
-    expect((await fetch(`${base}/user/email-fallback`)).status).toBe(401);
-    expect((await fetch(`${base}/user/email-fallback`, { method: "PATCH", headers: { ...json, ...cookie() }, body: JSON.stringify({ enabled: "yes" }) })).status).toBe(400);
-    prisma.account.findUnique.mockResolvedValueOnce({ id: owner.id, emailFallback: true } as any);
-    prisma.account.update.mockResolvedValueOnce({ id: owner.id, emailFallback: false } as any);
-    const r = await fetch(`${base}/user/email-fallback`, { method: "PATCH", headers: { ...json, ...cookie() }, body: JSON.stringify({ enabled: false }) });
-    expect(await r.json()).toEqual({ enabled: false });
-  });
-});
-
-describe("PUT /contacts/:id messaging fields", () => {
+describe("PUT /contacts/:id contact fields", () => {
   const put = (body: unknown, id = contact.id) => fetch(`${base}/contacts/${id}`, { method: "PUT", headers: { ...json, ...cookie() }, body: JSON.stringify(body) });
 
   it("allows updating contact email", async () => {
-    prisma.account.findUnique.mockResolvedValueOnce({ id: contact.id, ownerId: owner.id, phone: "+91 98765 43210", contactEmail: "desk@clinic.com", allowFallbackMessage: true } as any);
     prisma.account.update.mockResolvedValueOnce({ id: contact.id, contactEmail: "desk@clinic.com" } as any);
     const r = await put({ contactEmail: "desk@clinic.com" });
     expect(r.status).toBe(200);
   });
   it("rejects invalid email", async () => {
-    prisma.account.findUnique.mockResolvedValueOnce({ id: contact.id, ownerId: owner.id } as any);
     expect((await put({ contactEmail: "nope" })).status).toBe(400);
   });
   it("rejects boolean for email", async () => {
-    prisma.account.findUnique.mockResolvedValueOnce({ id: contact.id, ownerId: owner.id } as any);
     expect((await put({ contactEmail: 5 })).status).toBe(400);
   });
 });

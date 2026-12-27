@@ -1,16 +1,14 @@
 import type { ReactNode } from 'react';
-import { ArrowUpRight, CircleHelp, History, LogOut, MessageCircle, Phone as PhoneIcon, ShieldCheck, Users, UserRound } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, LogOut, MessageCircle, Phone as PhoneIcon, ShieldCheck, Users } from 'lucide-react';
 import { Link, useLocation } from 'wouter';
 import { IconButton } from '@/components/shared/IconButton';
 import { Preferences } from './Preferences';
 import { useAuth } from '@/hooks/useAuth';
 
 const navItems = [
-  { path: '/calls', label: 'Calls', icon: <PhoneIcon size={16} />, testId: 'nav-calls' },
-  { path: '/history', label: 'Task history', icon: <History size={16} />, testId: 'nav-history' },
   { path: '/claims', label: 'Claims', icon: <Users size={16} />, testId: 'nav-claims' },
-  { path: '/contacts', label: 'Contacts', icon: <Users size={16} />, testId: 'nav-contacts' },
-  { path: '/my-info', label: 'My info', icon: <UserRound size={16} />, testId: 'nav-my-info' },
+  { path: '/calls', label: 'Calls', icon: <PhoneIcon size={16} />, testId: 'nav-calls' },
+  { path: '/contacts', label: 'Insurers', icon: <Users size={16} />, testId: 'nav-contacts' },
 ] as const;
 
 export function AppLayout({
@@ -146,7 +144,7 @@ export function AppLayout({
               isActive(path) ? 'bg-[#ff9478] text-[#3b211b]' : 'text-[#d1dcd5]'
             }`}
           >
-            {label === 'Task history' ? 'History' : label}
+            {label}
           </Link>
         ))}
       </div>

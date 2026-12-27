@@ -1,12 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Redirect, Route, Switch } from 'wouter';
 import { CallsPage } from '@/individual/pages/CallsPage';
-import { HistoryPage } from '@/individual/pages/HistoryPage';
 import { ClaimDetailPage } from '@/individual/pages/ClaimDetailPage';
 import { ClaimsPage } from '@/individual/pages/ClaimsPage';
 import { ContactsPage } from '@/individual/pages/ContactsPage';
 import { ContactDetailPage } from '@/individual/pages/ContactDetailPage';
-import { OwnerInfoPage } from '@/individual/pages/OwnerInfoPage';
 import { TestCallWidget } from '@/individual/components/TestCallWidget';
 import { IncomingCallModal } from '@/individual/components/IncomingCallModal';
 import { LiveQuestionModal } from '@/individual/components/LiveQuestionModal';
@@ -14,7 +12,6 @@ import { CallObserverWidget } from '@/individual/components/CallObserverWidget';
 import { useCallDueNotifications, type CallDueNotification, type TaskDueNotification } from '@/individual/hooks/useCallDueNotifications';
 import { usePresence } from '@/hooks/usePresence';
 import { toast } from '@/hooks/use-toast';
-import { useLocation } from 'wouter';
 import { publishCallStatus } from '@/lib/callStatusBus';
 
 export default function IndividualApp() {
@@ -23,7 +20,6 @@ export default function IndividualApp() {
   const [liveQuestion, setLiveQuestion] = useState<{ queryId: string; callId: string; question: string; urgent: boolean } | null>(null);
   // The agent asked to patch the owner into a live call. The widget joins the call and shows the request.
   const [handoffCall, setHandoffCall] = useState<{ callId: string; contactName: string; handoff: { id: string; reason?: string; summary?: string } } | null>(null);
-  const [location, setLocation] = useLocation();
 
   // Opened from the push notification: /calls?handoff=<id>&call=<id>
   useEffect(() => {
@@ -98,7 +94,6 @@ export default function IndividualApp() {
         title: 'Your call agent has a question',
         description: event.question,
       });
-      setLocation('/my-info');
     },
     (event) => {
       // The agent placed (scheduled call) or answered (auto-answer) a call by itself.
@@ -132,11 +127,8 @@ export default function IndividualApp() {
         <Route path="/claims"   component={ClaimsPage} />
         <Route path="/claims/:claimId" component={ClaimDetailPage} />
         <Route path="/calls"    component={CallsPage} />
-        <Route path="/history"  component={HistoryPage} />
         <Route path="/contacts" component={ContactsPage} />
         <Route path="/contacts/:id" component={ContactDetailPage} />
-        <Route path="/queries"  component={() => <Redirect to="/my-info" />} />
-        <Route path="/my-info"  component={OwnerInfoPage} />
         <Route path="/"         component={() => <Redirect to="/claims" />} />
       </Switch>
 
