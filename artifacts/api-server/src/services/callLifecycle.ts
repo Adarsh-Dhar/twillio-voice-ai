@@ -4,8 +4,6 @@ import { analyzeCallForEscalation } from "./callAnalysis";
 import { askUserDuringCall, rejectLiveQueries } from "./liveEscalation";
 import { normalizeEndCallArgs } from "./endCallArgs";
 import { logger } from "../lib/logger";
-import { computeNextAttempt, MAX_ATTEMPTS } from "./schedulerPolicy";
-import { broadcastCallExhausted } from "./notifications";
 import { requestHandoff, handoffToolResponse, endLiveHandoff, closeCallHandoffs, type HandoffRequestInfo } from "./handoff";
 
 export interface EndCallArgs {
@@ -13,113 +11,6 @@ export interface EndCallArgs {
   summary: string;
   confirmedAt?: string;
   confirmationRef?: string;
-}
-
-/**
- * Applies a call outcome to the associated task.
- * Updates the task's scheduler status based on the outcome.
- *
- * - booked, rescheduled, cancelled, info_gathered: task is completed
- * - needs_user: task remains open, scheduler status is done (waiting on user)
- * - failed or no outcome: task is rescheduled with backoff
- *
- * Runs after post-call analysis so call.outcome reflects the analysis when the
- * agent didn't report one.
- *
- * If the call was placed by the agent (placedByAgent=true), we do NOT increment
- * callAttempts here - the scheduler counts its own attempts. Only manual calls increment.
- */
-export async function applyCallOutcomeToTask(callId: string): Promise<void> {
-  const call = await prisma.call.findUnique({
-    where: { id: callId },
-    select: { taskId: true, outcome: true, placedByAgent: true, individualId: true },
-  });
-
-  if (!call || !call.taskId) {
-    return;
-  }
-
-  const now = new Date();
-  const outcome = call.outcome;
-  const fromAgent = call.placedByAgent;
-
-  // Determine task update based on outcome
-  if (outcome === "booked" || outcome === "rescheduled" || outcome === "cancelled" || outcome === "info_gathered") {
-    // Task is completed
-    await prisma.task.update({
-      where: { id: call.taskId },
-      data: {
-        status: "done",
-        completedAt: now,
-        schedulerStatus: "done",
-      },
-    });
-    logger.info({ callId, taskId: call.taskId, outcome }, "callLifecycle: task completed");
-  } else if (outcome === "needs_user") {
-    // Task remains open, waiting on user (answer flow will reopen it)
-    await prisma.task.update({
-      where: { id: call.taskId },
-      data: {
-        status: "waiting_user",
-        schedulerStatus: "done",
-      },
-    });
-    logger.info({ callId, taskId: call.taskId, outcome }, "callLifecycle: task waiting on user");
-  } else {
-    // failed or no outcome - reschedule with backoff
-    const task = await prisma.task.findUnique({
-      where: { id: call.taskId },
-      select: { callAttempts: true, contactId: true },
-    });
-
-    // Only increment attempts for manual calls, not agent calls
-    const newAttempts = fromAgent ? (task?.callAttempts ?? 0) : (task?.callAttempts ?? 0) + 1;
-    const nextAttemptAt = computeNextAttempt(newAttempts, now);
-
-    // Check for exhaustion
-    if (newAttempts >= MAX_ATTEMPTS) {
-      await prisma.task.update({
-        where: { id: call.taskId },
-        data: {
-          callAttempts: newAttempts,
-          lastAttemptAt: now,
-          schedulerStatus: "done",
-          status: "cancelled",
-        },
-      });
-      logger.info({ callId, taskId: call.taskId, outcome, attempts: newAttempts }, "callLifecycle: task exhausted");
-
-      // Notify owner about exhaustion
-      if (call.individualId && task?.contactId) {
-        const taskDetails = await prisma.task.findUnique({
-          where: { id: call.taskId },
-          select: { title: true, contact: { select: { name: true } } },
-        });
-        broadcastCallExhausted({
-          type: 'call_exhausted',
-          ownerId: call.individualId,
-          contactId: task.contactId,
-          taskId: call.taskId,
-          contactName: taskDetails?.contact.name || 'Unknown',
-          title: taskDetails?.title || 'Unknown',
-          attempts: newAttempts,
-        }).catch((err) => {
-          logger.error({ err, callId, taskId: call.taskId }, "callLifecycle: failed to broadcast call exhausted");
-        });
-      }
-    } else {
-      await prisma.task.update({
-        where: { id: call.taskId },
-        data: {
-          callAttempts: newAttempts,
-          lastAttemptAt: now,
-          schedulerStatus: "pending",
-          nextAttemptAt,
-        },
-      });
-      logger.info({ callId, taskId: call.taskId, outcome, nextAttemptAt, fromAgent }, "callLifecycle: task rescheduled");
-    }
-  }
 }
 
 export function createCallLifecycle(opts: {
@@ -258,19 +149,13 @@ export function createCallLifecycle(opts: {
 
     await rejectLiveQueries(opts.callId);
 
-    // Analyse FIRST: if the agent never called end_call, the analysis fills in
-    // call.outcome, and the task must be updated from that — not treated as a
-    // failed attempt and rescheduled.
+    // Analyse FIRST: if the agent never called end_call, the analysis fills in call.outcome.
     await analyzeCallForEscalation(opts.callId).catch((err) =>
       logger.error({ err, callId: opts.callId }, "callLifecycle: post-call analysis failed")
     );
 
     await updateClaimFromCall(opts.callId).catch((err) =>
       logger.error({ err, callId: opts.callId }, "callLifecycle: claim update failed")
-    );
-
-    await applyCallOutcomeToTask(opts.callId).catch((err) =>
-      logger.error({ err, callId: opts.callId }, "callLifecycle: failed to apply outcome to task")
     );
   }
 

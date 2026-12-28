@@ -3,12 +3,6 @@ import { isOnline, sendToAccount } from './presence';
 import { logger } from '../lib/logger';
 import { isWithinAllowedWindow, DEFAULT_BUSINESS_HOURS, parseBusinessHours } from './schedulerPolicy';
 import { loadClosureInfo } from './businessClosures';
-import { handleAgentCallDeclined } from './declineHandling';
-
-// Shared ringing timeout constant (default 30 seconds, override via env)
-// This is used by the scheduler for bookkeeping; actual telephony timeout is provider-controlled
-export const DEFAULT_RINGING_TIMEOUT_MS = 30000;
-export const RINGING_TIMEOUT_MS = Number(process.env.RINGING_TIMEOUT_MS) || DEFAULT_RINGING_TIMEOUT_MS;
 
 export type CallRole = 'individual' | 'business';
 
@@ -16,13 +10,6 @@ export class NotInContactsError extends Error {
   constructor(message = "You are not in the receiver's contact list") {
     super(message);
     this.name = 'NotInContactsError';
-  }
-}
-
-export class AgentModeOffError extends Error {
-  constructor(message = 'Agent mode is off') {
-    super(message);
-    this.name = 'AgentModeOffError';
   }
 }
 
@@ -303,10 +290,8 @@ export async function getTranscriptFor(callId: string, accountId: string, role: 
  */
 export async function dialCallAs(
   contactId: string,
-  taskId: string | null,
   dialerId: string,
-  dialerRole: CallRole,
-  opts: { agent?: boolean } = {}
+  dialerRole: CallRole
 ): Promise<{ call: any; status: 'missed' | 'ringing' | 'in-progress'; delivered?: boolean }> {
   if (!contactId) {
     throw new Error('contactId is required');
@@ -325,14 +310,6 @@ export async function dialCallAs(
 
   if (!contact) {
     throw new Error('Contact not found');
-  }
-
-  // The agent may only dial on its own when the owner has agent mode on (server-side guard, so it
-  // holds even if the toggle was switched off after the scheduler claimed the task).
-  if (opts.agent) {
-    if (dialerRole !== 'individual' || !(await isAgentModeOn(dialerId))) {
-      throw new AgentModeOffError();
-    }
   }
 
   // Determine the parties using linkedAccountId
@@ -450,22 +427,6 @@ export async function dialCallAs(
     throw new Error('No valid callee account found');
   }
 
-  // Validate taskId if provided (compare against the actual contact used for the call)
-  if (taskId) {
-    const task = await prisma.task.findUnique({
-      where: { id: taskId },
-      select: { contactId: true },
-    });
-    if (!task) {
-      throw new Error('Task not found');
-    }
-    // For business dialing, the task should belong to the business's mirror contact
-    // For individual dialing, the task should belong to the individual's contact
-    if (task.contactId !== callContactId) {
-      throw new Error('Task does not belong to this contact');
-    }
-  }
-
   // Get or create conversation (use mirror's conversation if business dialing)
   let conversation;
   if (callConversationId) {
@@ -493,13 +454,10 @@ export async function dialCallAs(
   const online = isOnline(calleeAccountId);
 
   // Mark any previous ringing calls from the same dialer as missed
-  // This ensures only the latest call shows Accept/Decline buttons
-  // Agent-placed calls (several calendar events can fall on the same minute) must not hang up each
-  // other's ringing calls to DIFFERENT businesses, so for those only supersede a ring to the same callee.
+  // This ensures only the latest call shows Accept/Decline buttons.
   const previousRingingCalls = await prisma.call.findMany({
     where: {
       status: 'ringing',
-      ...(opts.agent ? { calleeAccountId } : {}),
       OR: [
         { individualId: dialerId },
         { businessId: dialerId },
@@ -532,7 +490,6 @@ export async function dialCallAs(
 
   // Note: We removed the immediate "missed" check for offline callees.
   // Calls should always start as "ringing" regardless of online status.
-  // The scheduler will mark them as "missed" after RINGING_TIMEOUT_MS if nobody accepts.
   // This ensures proper call flow and notification delivery.
 
   if (autoAnswer) {
@@ -548,11 +505,9 @@ export async function dialCallAs(
         conversationId: conversation.id,
         from: calleeAccountId,
         to: calleeAccountId,
-        taskId,
         individualId,
         businessId,
         initiatedBy: dialerRole,
-        placedByAgent: opts.agent ?? false,
       },
     });
 
@@ -595,11 +550,9 @@ export async function dialCallAs(
       conversationId: conversation.id,
       from: dialerRole === 'individual' ? 'agent' : calleeAccountId,
       to: calleeAccountId,
-      taskId,
       individualId,
       businessId,
       initiatedBy: dialerRole,
-      placedByAgent: opts.agent ?? false,
     },
   });
 
@@ -609,22 +562,11 @@ export async function dialCallAs(
     select: { name: true },
   });
 
-  // Get task context if provided
-  const taskContext = taskId ? await prisma.task.findUnique({
-    where: { id: taskId },
-    select: { id: true, title: true, description: true, kind: true, dueDate: true, meta: true, parentTaskId: true },
-  }) : null;
-
   // Send incoming call notification to callee
   const delivered = sendToAccount(calleeAccountId, {
     type: 'incoming_call',
     callId: call.id,
     callerName: caller?.name || 'Unknown',
-    taskContext: taskContext ? {
-      taskId: taskContext.id,
-      title: taskContext.title,
-      description: taskContext.description,
-    } : null,
   });
 
   // Also notify the caller so their call list updates
@@ -632,8 +574,6 @@ export async function dialCallAs(
     type: 'call_created',
     callId: call.id,
   });
-
-  // Note: Ringing timeout is handled by the scheduler sweep, not a local setTimeout
 
   return { call, status: 'ringing', delivered };
 }
@@ -739,8 +679,6 @@ export async function declineCallAs(callId: string, accountId: string, role: Cal
       individualId: true,
       businessId: true,
       initiatedBy: true,
-      placedByAgent: true,
-      taskId: true,
     },
   });
 
@@ -795,11 +733,6 @@ export async function declineCallAs(callId: string, accountId: string, role: Cal
       callId,
       status: 'declined',
     });
-  }
-
-  // The agent placed this call: apply the owner's recall limit (or mark the business non-responsive).
-  if (call.placedByAgent && call.taskId) {
-    await handleAgentCallDeclined(callId);
   }
 
   return { status: 'declined' };

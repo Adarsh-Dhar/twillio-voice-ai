@@ -1,13 +1,10 @@
 /**
- * Scheduler Policy: pure functions for scheduling logic (no DB, no server-timezone dependence).
- * - Exponential backoff for retries
- * - Allowed window: owner quiet hours + contact business hours + business closures
- * - Business-hours validation
+ * Call-window policy: pure functions for business-hours / closure checks
+ * (no DB, no server-timezone dependence). Used by the manual-dial advisory
+ * (dialAdvisory.ts) and the business-hours guard in callSignaling.ts.
  */
 
 import { activeClosure, type Closure } from './closurePolicy';
-
-export const MAX_ATTEMPTS = Number(process.env.SCHEDULER_MAX_ATTEMPTS) || 3;
 
 /** days: 0 = Sunday to 6 = Saturday. start: 0-23. end: 1-24 (exclusive). tz: IANA zone of the business. */
 export interface BusinessHours {
@@ -39,31 +36,6 @@ const STEP_MS = 15 * 60 * 1000; // every real UTC offset is a multiple of 15 min
 const MAX_SEARCH_STEPS = 8 * 24 * 4; // look up to 8 days ahead
 export const OPEN_ENDED_RECHECK_MS = 60 * 60 * 1000; // re-check an open-ended closure every hour
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-// Backoff: attempts is 1-indexed. 1 = 15 min, 2 = 1 h, 3 = 4 h, 4+ = 8 h.
-export function computeNextAttempt(attempts: number, now: Date): Date {
-  return new Date(now.getTime() + getBackoffMs(attempts));
-}
-
-/**
- * Retry cadence when the AGENT dials the business itself (callScheduler → agentPlaceCall).
- * A business that was offline or didn't pick up at the scheduled minute should be retried soon,
- * not 15 minutes later: attempt 1 → +2 min, attempt 2 → +10 min, then the normal backoff.
- * Override the first gap with AUTO_DIAL_RETRY_MS.
- */
-export function computeAutoDialRetry(attempts: number, now: Date): Date {
-  const first = Number(process.env.AUTO_DIAL_RETRY_MS) || 2 * 60 * 1000;
-  if (attempts <= 1) return new Date(now.getTime() + first);
-  if (attempts === 2) return new Date(now.getTime() + 5 * first);
-  return computeNextAttempt(attempts, now);
-}
-
-function getBackoffMs(attempts: number): number {
-  const schedule = [15 * 60 * 1000, 60 * 60 * 1000, 4 * 60 * 60 * 1000];
-  if (attempts <= 0) return schedule[0];
-  if (attempts - 1 < schedule.length) return schedule[attempts - 1];
-  return 8 * 60 * 60 * 1000;
-}
 
 // Time helpers: always computed from Intl, never from the server's local time.
 function resolveTz(tz: string | null | undefined): string {

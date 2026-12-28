@@ -3,11 +3,12 @@
  *
  * A plain WebSocket from a browser mic feeds the Gemini Live pipeline
  * (STT+LLM+TTS in one streaming session) and plays the response back through
- * the Web Audio API. In-app only by design (see callScheduler.ts header);
- * no phone numbers or carriers — every "call" happens over your own network connection.
+ * the Web Audio API. This server is also the internal adapter for Twilio
+ * Media Streams (see twilioCall.ts), which presents each phone call as a
+ * synthetic browser socket on this same path.
  *
  * Wire protocol (JSON messages over the WebSocket):
- *   → { type: "start", contactId?: string, taskId?: string, userId?: string }  browser → server
+ *   → { type: "start", contactId?: string, userId?: string }  browser → server
  *   → { type: "audio", payload: "<base64 pcm16 16kHz>" }                      browser → server
  *   → { type: "stop" }                                                        browser → server
  *   ← { type: "ready", callId, conversationId }                                server → browser
@@ -31,7 +32,7 @@ import { logger } from "../lib/logger";
 import { loadOwnerInfo } from "./ownerInfo";
 
 // A fixed synthetic contact that all browser test calls are logged against,
-// so they show up in the normal Contact/Conversation/Task UI without needing
+// so they show up in the normal Contact/Conversation UI without needing
 // a real phone number. Created lazily on first use, scoped to the login account
 // that initiates the call (via userId in the "start" message).
 const TEST_CONTACT_NAME = "Browser Test";
@@ -119,7 +120,6 @@ export function createBrowserVoiceStream(): WebSocketServer {
         case "start": {
           try {
             const contactId: string | undefined = msg.contactId;
-            const taskId: string | undefined    = msg.taskId;
 
             let contact;
 
@@ -202,7 +202,6 @@ export function createBrowserVoiceStream(): WebSocketServer {
                 to: (req as any).phone?.to ?? "browser",
                 providerSid: (req as any).phone?.sid ?? null,
                 startedAt,
-                taskId: taskId ?? null,
                 individualId: contact.ownerId,
                 // the business account this contact is linked to (null for an unlinked contact)
                 businessId: contact.linkedAccountId ?? null,

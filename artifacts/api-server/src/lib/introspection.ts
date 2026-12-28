@@ -52,24 +52,6 @@ export async function getActiveHoldsCount(): Promise<number> {
   return 0;
 }
 
-// Scheduler claim counts
-export async function getSchedulerClaimCounts(): Promise<Record<string, number>> {
-  if (!isTestMode()) {
-    return {};
-  }
-
-  try {
-    const claimed = await prisma.task.count({
-      where: {
-        status: 'claimed',
-      },
-    });
-    return { claimed };
-  } catch (error) {
-    return {};
-  }
-}
-
 // Get all introspection metrics
 export async function getIntrospectionMetrics() {
   return {
@@ -77,6 +59,5 @@ export async function getIntrospectionMetrics() {
     pendingQueries: await getPendingQueryCount(),
     roomCount: getRoomCount(),
     activeHolds: await getActiveHoldsCount(),
-    schedulerClaimCounts: await getSchedulerClaimCounts(),
   };
 }

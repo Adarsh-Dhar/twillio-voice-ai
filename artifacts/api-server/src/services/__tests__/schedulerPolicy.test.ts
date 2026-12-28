@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
 import {
-  computeNextAttempt,
   isWithinAllowedWindow,
   validateBusinessHours,
   parseBusinessHours,
@@ -10,16 +9,6 @@ import {
 } from '../schedulerPolicy';
 
 const IST = 'Asia/Kolkata';
-
-describe('computeNextAttempt', () => {
-  const now = new Date('2026-10-08T10:00:00Z');
-  it('backs off 15 min, 1 h, 4 h, then caps at 8 h', () => {
-    expect(computeNextAttempt(1, now).getTime() - now.getTime()).toBe(15 * 60_000);
-    expect(computeNextAttempt(2, now).getTime() - now.getTime()).toBe(60 * 60_000);
-    expect(computeNextAttempt(3, now).getTime() - now.getTime()).toBe(4 * 60 * 60_000);
-    expect(computeNextAttempt(9, now).getTime() - now.getTime()).toBe(8 * 60 * 60_000);
-  });
-});
 
 describe('quiet hours (owner timezone, wrap-around)', () => {
   it('defers 01:30 IST to 06:00 IST (00:30Z), independent of server timezone', () => {

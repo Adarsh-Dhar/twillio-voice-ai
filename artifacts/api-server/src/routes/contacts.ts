@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
-import { parseContactEmail } from "../services/outbound/contactFields";
+import { parseContactEmail } from "../services/contactEmail";
 import { writeRateLimit } from "../lib/rateLimit";
 import { contactCreateSchema, contactUpdateSchema } from "@workspace/api-zod";
 import "../lib/authMiddleware"; // Import to ensure Request type augmentation is applied

@@ -5,18 +5,15 @@ import { ClaimDetailPage } from '@/individual/pages/ClaimDetailPage';
 import { ClaimsPage } from '@/individual/pages/ClaimsPage';
 import { ContactsPage } from '@/individual/pages/ContactsPage';
 import { ContactDetailPage } from '@/individual/pages/ContactDetailPage';
-import { TestCallWidget } from '@/individual/components/TestCallWidget';
 import { IncomingCallModal } from '@/individual/components/IncomingCallModal';
 import { LiveQuestionModal } from '@/individual/components/LiveQuestionModal';
 import { CallObserverWidget } from '@/individual/components/CallObserverWidget';
-import { useCallDueNotifications, type CallDueNotification, type TaskDueNotification } from '@/individual/hooks/useCallDueNotifications';
 import { usePresence } from '@/hooks/usePresence';
 import { toast } from '@/hooks/use-toast';
 import { publishCallStatus } from '@/lib/callStatusBus';
 
 export default function IndividualApp() {
-  const [dueCall, setDueCall] = useState<CallDueNotification | null>(null);
-  const [incomingCall, setIncomingCall] = useState<{ callId: string; callerName: string; taskContext?: { taskId: string; title: string; description: string | null } | null } | null>(null);
+  const [incomingCall, setIncomingCall] = useState<{ callId: string; callerName: string } | null>(null);
   const [liveQuestion, setLiveQuestion] = useState<{ queryId: string; callId: string; question: string; urgent: boolean } | null>(null);
   // The agent asked to patch the owner into a live call. The widget joins the call and shows the request.
   const [handoffCall, setHandoffCall] = useState<{ callId: string; contactName: string; handoff: { id: string; reason?: string; summary?: string } } | null>(null);
@@ -32,38 +29,6 @@ export default function IndividualApp() {
     }
   }, []);
 
-  useCallDueNotifications(
-    (notification) => {
-      const attemptText = notification.attempt && notification.maxAttempts
-        ? ` (attempt ${notification.attempt} of ${notification.maxAttempts})`
-        : '';
-      toast({
-        title: 'Call due',
-        description: `Time to call ${notification.contactName} about: ${notification.title}${attemptText}`,
-      });
-      setDueCall(notification);
-    },
-    (n) => toast({
-      title: 'Could not reach contact',
-      description: `Couldn't reach ${n.contactName} about "${n.title}" after ${n.attempts} attempts. Open the task to call manually.`,
-    }),
-    (m) => {
-      const titles: Record<string, string> = {
-        appointment: 'Appointment coming up',
-        bring: 'Bring documents',
-        pay: 'Payment due',
-        submit: 'Submission due',
-        reminder: 'Reminder',
-        follow_up: 'Follow-up due',
-        other: 'Task due',
-      };
-      toast({
-        title: titles[m.kind] || titles.other,
-        description: m.title,
-      });
-    }
-  );
-
   // Enable presence for individual users to get call status updates and live questions
   usePresence(
     (event) => {
@@ -71,7 +36,6 @@ export default function IndividualApp() {
       setIncomingCall({
         callId: event.callId,
         callerName: event.callerName,
-        taskContext: event.taskContext,
       });
     },
     (event) => {
@@ -131,15 +95,6 @@ export default function IndividualApp() {
         <Route path="/contacts/:id" component={ContactDetailPage} />
         <Route path="/"         component={() => <Redirect to="/claims" />} />
       </Switch>
-
-      {dueCall && (
-        <TestCallWidget
-          contactId={dueCall.contactId}
-          taskId={dueCall.taskId}
-          taskTitle={dueCall.title}
-          onClose={() => setDueCall(null)}
-        />
-      )}
 
       {incomingCall && (
         <IncomingCallModal

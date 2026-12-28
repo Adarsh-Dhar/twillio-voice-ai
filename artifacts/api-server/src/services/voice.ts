@@ -1,13 +1,11 @@
 /**
- * Attaches the voice + notifications WebSocket servers to the HTTP server's
+ * Attaches the voice + presence WebSocket servers to the HTTP server's
  * "upgrade" event.
  *
- * Three paths are routed here: `/media/browser` (the in-browser test call —
- * mic in, Gemini Live audio out; in-app only by design (see callScheduler.ts header);
- * no phone numbers or carriers), `/presence` (live presence registry), and
- * `/notifications` (server → browser push,
- * used by services/callScheduler.ts to tell an open tab a task's due date has arrived).
- * Route by `req.url` here rather than having each transport register its own
+ * Two paths are routed here: `/media/browser` (the internal call transport —
+ * mic in, Gemini Live audio out; also the adapter Twilio Media Streams use,
+ * see twilioCall.ts) and `/presence` (live presence registry). Route by
+ * `req.url` here rather than having each transport register its own
  * `server.on("upgrade", ...)` listener — every listener sees every upgrade
  * request, so uncoordinated listeners can steal or destroy each other's
  * connections.
@@ -17,7 +15,6 @@ import type { Server } from "http";
 import type { IncomingMessage } from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import { createBrowserVoiceStream } from "./voiceStreamBrowser";
-import { createNotificationsStream } from "./notifications";
 import { registerPresence, unregisterPresence } from "./presence";
 import { logger } from "../lib/logger";
 import { verifyToken } from "../lib/jwt";
@@ -64,7 +61,6 @@ function extractUserId(req: IncomingMessage): string | null {
 
 export function attachVoiceStreams(server: Server) {
   const browserWss = createBrowserVoiceStream();
-  const notificationsWss = createNotificationsStream();
 
   const twilioWss = createTwilioStream(browserWss);
 
@@ -73,11 +69,10 @@ export function attachVoiceStreams(server: Server) {
 
   // Increase max listeners to prevent EventEmitter warnings
   browserWss.setMaxListeners(50);
-  notificationsWss.setMaxListeners(50);
   presenceWss.setMaxListeners(50);
 
   // Attach heartbeat to all WebSocket servers (S2)
-  for (const w of [browserWss, notificationsWss, presenceWss]) attachHeartbeat(w);
+  for (const w of [browserWss, presenceWss]) attachHeartbeat(w);
 
   // Handle presence connections
   presenceWss.on("connection", (ws: WebSocket, req: any) => {
@@ -136,12 +131,6 @@ export function attachVoiceStreams(server: Server) {
         logger.info({ userId }, "Presence WebSocket upgrade complete, emitting connection event");
         presenceWss.emit("connection", ws, req);
       });
-      return;
-    }
-
-    if (pathname === "/notifications") {
-      logger.info({ userId }, "Handling /notifications WebSocket upgrade");
-      notificationsWss.handleUpgrade(req, socket, head, (ws) => notificationsWss.emit("connection", ws, req));
       return;
     }
 

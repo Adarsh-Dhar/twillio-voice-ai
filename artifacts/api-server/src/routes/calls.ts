@@ -16,7 +16,6 @@
  */
 
 import { Router, type IRouter } from 'express';
-import { prisma } from '@workspace/db-prisma';
 import { asyncHandler } from '../lib/asyncHandler';
 import { getAccountRole } from '../lib/roles';
 import {
@@ -90,78 +89,20 @@ export function createCallsRouter(role: CallRole): IRouter {
   // ---------------------------------------------------------------------------
 
   router.post('/dial', asyncHandler(async (req, res) => {
-    const { contactId, taskId } = req.body;
+    const { contactId } = req.body;
 
     if (!contactId) {
       res.status(400).json({ error: 'contactId is required' });
       return;
     }
 
-    logger.info({ userId: req.userId, contactId, taskId, role }, 'dial: received call request');
+    logger.info({ userId: req.userId, contactId, role }, 'dial: received call request');
 
     try {
       // Individuals dialing by hand: reject if the business blocks calls during a closure,
       // otherwise carry a warning (closed / outside hours) back with the response.
       const advisory = role === 'individual' ? await getDialAdvisory(String(contactId), req.userId!) : {};
       if (advisory.blocked) {
-        // Create a task to call back at the next available time
-        if (advisory.blocked.reopensAt) {
-          try {
-            const contact = await prisma.account.findUnique({
-              where: { id: String(contactId) },
-              select: { id: true, name: true },
-            });
-            if (contact) {
-              // Find or create a conversation for this contact
-              let conversation = await prisma.conversation.findFirst({
-                where: { contactId: contact.id },
-              });
-              if (!conversation) {
-                conversation = await prisma.conversation.create({
-                  data: {
-                    contactId: contact.id,
-                    title: `Chat with ${contact.name}`,
-                  },
-                });
-              }
-
-              const nextAttemptAt = new Date(advisory.blocked.reopensAt);
-              
-              // Check if a task already exists for this contact at the same time
-              const existingTask = await prisma.task.findFirst({
-                where: {
-                  contactId: contact.id,
-                  dueDate: nextAttemptAt,
-                  status: { in: ['open', 'suggested'] },
-                },
-              });
-
-              if (!existingTask) {
-                const task = await prisma.task.create({
-                  data: {
-                    title: `Call ${contact.name}`,
-                    description: 'Call rescheduled due to business hours',
-                    status: 'open',
-                    kind: 'call',
-                    contactId: contact.id,
-                    conversationId: conversation.id,
-                    dueDate: nextAttemptAt,
-                    nextAttemptAt: nextAttemptAt,
-                    schedulerStatus: 'pending',
-                    callAttempts: 0,
-                  },
-                  include: { contact: true },
-                });
-                logger.info({ contactId: contact.id, nextAttemptAt, taskId: task.id }, 'Created callback task for blocked call');
-              } else {
-                logger.info({ contactId: contact.id, nextAttemptAt, existingTaskId: existingTask.id }, 'Task already exists for this time, skipping creation');
-              }
-            }
-          } catch (taskError) {
-            logger.error({ error: taskError }, 'Failed to create callback task for blocked call');
-          }
-        }
-
         res.status(409).json({
           error: advisory.blocked.message,
           code: 'BUSINESS_CLOSED',
@@ -172,7 +113,7 @@ export function createCallsRouter(role: CallRole): IRouter {
         return;
       }
 
-      const result = await dialCallAs(String(contactId), taskId ? String(taskId) : null, req.userId!, role);
+      const result = await dialCallAs(String(contactId), req.userId!, role);
 
       if (result.status === 'missed') {
         res.status(202).json({ callId: result.call.id, status: 'missed' });

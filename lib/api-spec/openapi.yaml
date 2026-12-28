@@ -254,9 +254,6 @@ components:
         confirmationRef:
           type: string
           nullable: true
-        taskId:
-          type: string
-          nullable: true
       required:
         - id
         - status
@@ -286,76 +283,6 @@ components:
         - status
         - isKnowledgeGap
         - urgent
-    Task:
-      type: object
-      properties:
-        id:
-          type: string
-        title:
-          type: string
-        description:
-          type: string
-          nullable: true
-        status:
-          type: string
-          enum: [suggested, open, in_progress, done, cancelled]
-        priority:
-          type: string
-          enum: [low, normal, high]
-        dueDate:
-          type: string
-          format: date-time
-          nullable: true
-        confidence:
-          type: number
-          format: float
-        source:
-          type: string
-        createdAt:
-          type: string
-          format: date-time
-        updatedAt:
-          type: string
-          format: date-time
-        completedAt:
-          type: string
-          format: date-time
-          nullable: true
-        kind:
-          type: string
-          enum: [appointment, bring, pay, submit, follow_up, call, reminder, other]
-        meta:
-          type: object
-          nullable: true
-          additionalProperties: true
-        parentTaskId:
-          type: string
-          nullable: true
-        callAttempts:
-          type: integer
-        lastAttemptAt:
-          type: string
-          format: date-time
-          nullable: true
-        nextAttemptAt:
-          type: string
-          format: date-time
-          nullable: true
-        schedulerStatus:
-          type: string
-          enum: [pending, claimed, done, exhausted, stale]
-      required:
-        - id
-        - title
-        - status
-        - priority
-        - confidence
-        - source
-        - createdAt
-        - updatedAt
-        - kind
-        - callAttempts
-        - schedulerStatus
     Contact:
       type: object
       properties:

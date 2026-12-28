@@ -6,11 +6,6 @@ import { acceptCall, declineCall } from '@/lib/api/calls';
 interface IncomingCallData {
   callId: string;
   callerName: string;
-  taskContext?: {
-    taskId: string;
-    title: string;
-    description: string | null;
-  } | null;
 }
 
 export function IncomingCallModal({
@@ -78,16 +73,6 @@ export function IncomingCallModal({
         </div>
 
         <p className="mb-4 text-xs text-muted-foreground">Your AI agent will take the call for you</p>
-
-        {incomingCall.taskContext && (
-          <div className="mb-6 rounded-lg bg-muted/30 p-3">
-            <p className="text-xs font-semibold text-muted-foreground">Calling about:</p>
-            <p className="text-sm font-medium">{incomingCall.taskContext.title}</p>
-            {incomingCall.taskContext.description && (
-              <p className="mt-1 text-xs text-muted-foreground">{incomingCall.taskContext.description}</p>
-            )}
-          </div>
-        )}
 
         <div className="flex justify-center gap-4">
           <button

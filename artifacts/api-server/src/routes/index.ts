@@ -1,7 +1,6 @@
 import { Router, type IRouter } from "express";
 import healthRouter from "./health";
 import authRouter from "./auth";
-import outboundRouter from "./outbound";
 import contactsRouter from "./contacts";
 import contactFilesRouter from "./contactFiles";
 import callsRouter from "./calls";
@@ -18,7 +17,6 @@ const router: IRouter = Router();
 router.use(healthRouter);
 router.use(authRouter);
 router.use(twilioRouter);
-router.use(outboundRouter); // opt-out links from fallback messages (signed token, no login)
 
 // ── Protected routes (require authentication) ─────────────────────────────
 router.use(asyncHandler(requireAuth, "Authentication failed"));

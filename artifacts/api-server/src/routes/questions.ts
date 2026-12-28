@@ -26,8 +26,8 @@ import { resolveLiveQuery } from "../services/liveEscalation";
 /**
  * Exported for testing: handles the logic after a query is answered
  * - Resolves live query if call is in progress
- * - Re-opens original task once with answer attached
- * - Creates callback task only when call had no task
+ * - When the call belongs to a claim, records the answer as a ClaimEvent
+ *   on that claim's timeline
  * - No longer directly upserts to ContactKnowledge; extraction reads the transcript message instead
  */
 export async function handleQueryAnswered(
@@ -40,36 +40,20 @@ export async function handleQueryAnswered(
       return;
     }
 
-    // Call already ended - re-open original task once with answer attached
+    // Call already ended - if it was a claim call, put the answer on the claim timeline
     const call = await prisma.call.findUnique({ where: { id: query.callId } });
-    if (call?.taskId && call.status !== "in-progress") {
-      const task = await prisma.task.findUnique({ where: { id: call.taskId }, select: { description: true } });
-      await prisma.task.update({
-        where: { id: call.taskId },
-        data: {
-          status: "open",
-          callTriggeredAt: null,
-          schedulerStatus: "pending",
-          nextAttemptAt: new Date(),
-          callAttempts: 0,
-          description: (task?.description || "") + `\n\nAnswer from user: ${answer}`,
-        },
+    if (call?.claimId && call.status !== "in-progress") {
+      const claim = await prisma.claim.findFirst({
+        where: { id: call.claimId, archivedAt: null },
+        select: { id: true },
       });
-    }
-
-    // Create callback task only when call had no task
-    if (!call?.taskId) {
-      await prisma.task.create({
+      if (!claim) return;
+      await prisma.claimEvent.create({
         data: {
-          title: `Call back with answer: ${query.question}`,
-          description: `Answer from user: ${answer}`,
-          status: "open",
-          priority: "high",
-          dueDate: new Date(),
-          source: "escalation",
-          conversationId: query.conversationId,
-          contactId: query.contactId,
-          kind: "call",
+          claimId: claim.id,
+          type: "answer",
+          summary: `You answered a question from the call: ${query.question}`,
+          data: { question: query.question, answer, source: "user" },
         },
       });
     }

@@ -162,9 +162,6 @@ export async function analyzeCallForEscalation(callId: string): Promise<void> {
     where: { contactId: call.contactId, status: "active" },
     orderBy: { category: "asc" },
   });
-  const task = call.taskId
-    ? await prisma.task.findUnique({ where: { id: call.taskId }, select: { title: true, description: true } })
-    : null;
 
   const knowledgeBlock =
     facts.length > 0
@@ -172,10 +169,6 @@ export async function analyzeCallForEscalation(callId: string): Promise<void> {
         facts.map((f) => `- (${f.category}) ${f.key}: ${f.value}`).join("\n")
       : "";
   const existingKeys = facts.map((f) => f.key).join(", ");
-  const taskBlock = task
-    ? `\n\nTHE GOAL OF THIS CALL: "${task.title}"` + (task.description ? ` — ${task.description}` : "") +
-      "\nJudge \"did the agent get what it needed\" against this goal."
-    : "";
 
   // On a call, "user" rows are the external contact and "assistant" rows are the agent.
   // Label the speakers inside the text so the roles can't be misread.
@@ -223,7 +216,6 @@ export async function analyzeCallForEscalation(callId: string): Promise<void> {
     '  "knowledgeCategory": string | null,\n' +
     '  "outcome": "info_gathered" | "needs_user" | "failed" | null\n' +
     "}" +
-    taskBlock +
     knowledgeBlock;
 
   const validOutcomes = ["info_gathered", "needs_user", "failed"] as const;
@@ -296,7 +288,7 @@ export async function analyzeCallForEscalation(callId: string): Promise<void> {
     where: { id: callId },
     data: {
       isEnoughKnowledge,
-      // Only fill the outcome if the agent didn't report one; callLifecycle applies it to the task afterwards.
+      // Only fill the outcome if the agent didn't report one.
       outcome: call.outcome || llmOutcome,
     },
   });

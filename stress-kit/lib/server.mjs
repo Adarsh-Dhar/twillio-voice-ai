@@ -56,7 +56,6 @@ class ServerInstance {
       NODE_ENV: 'development',
       ...(this.testMode ? {
         GOOGLE_CALENDAR_DRIVER: 'fake',
-        OUTBOUND_TRANSPORT: 'capture',
         MAX_CALL_DURATION_MINUTES: process.env.P7_CAP_MINUTES || '1',
       } : {}),
       ...(this.extraEnv || {}),

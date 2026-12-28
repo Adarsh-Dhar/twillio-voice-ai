@@ -55,7 +55,6 @@ export type Call = {
   outcomeSummary: string | null;
   confirmedAt: string | null;
   confirmationRef: string | null;
-  taskId: string | null;
   contact?: {
     id: string;
     name: string;
@@ -112,11 +111,11 @@ export const fetchAllCalls = async (): Promise<Call[]> => {
 };
 
 /** Dial a call to a service account. */
-export const dialCall = async (contactId: string, taskId?: string): Promise<DialCallResponse> => {
+export const dialCall = async (contactId: string): Promise<DialCallResponse> => {
   const response = await apiFetch(`${API_BASE_URL}/calls/dial`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contactId, taskId }),
+    body: JSON.stringify({ contactId }),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));

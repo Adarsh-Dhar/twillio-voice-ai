@@ -35,7 +35,6 @@ export const contactCreateSchema = z.object({
   color: z.string().max(MAX_COLOR_LENGTH).optional(),
   note: safeString(MAX_NOTE_LENGTH).optional(),
   contactEmail: z.string().email().optional(),
-  allowFallbackMessage: z.boolean().optional(),
   withConversation: z.boolean().optional(),
 });
 
@@ -48,7 +47,6 @@ export const contactUpdateSchema = z.object({
   color: z.string().max(MAX_COLOR_LENGTH).optional(),
   note: safeString(MAX_NOTE_LENGTH).optional(),
   contactEmail: z.string().email().optional(),
-  allowFallbackMessage: z.boolean().optional(),
   businessHoursJson: z.any().optional(),
 });
 

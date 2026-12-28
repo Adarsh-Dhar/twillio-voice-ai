@@ -76,3 +76,6 @@ dev.db-wal
 
 claude
 
+
+# Local database backups
+backups/

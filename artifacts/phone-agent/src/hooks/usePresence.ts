@@ -1,7 +1,7 @@
 import { useEffect, useRef, useCallback } from 'react';
 
 export type PresenceEvent =
-  | { type: 'incoming_call'; callId: string; callerName: string; taskContext?: { taskId: string; title: string; description: string | null } | null }
+  | { type: 'incoming_call'; callId: string; callerName: string }
   | { type: 'call_status'; callId: string; status: 'in-progress' | 'missed' | 'declined' }
   | { type: 'user_question'; queryId: string; callId: string; question: string; urgent: boolean }
   | { type: 'post_call_question'; queryId: string; question: string; contactId: string }

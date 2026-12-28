@@ -20,8 +20,7 @@ makes outbound calls to insurers on the user's behalf.
 ## Architecture
 
 - `artifacts/api-server` — Express + Prisma API. Routes: `auth`, `claims`, `calls`,
-  `contacts`, `contactFiles`, `outbound` (public opt-out links), `twilioWebhooks`,
-  `health`.
+  `contacts`, `contactFiles`, `twilioWebhooks`, `health`.
 - `artifacts/phone-agent` — React + Vite frontend. `IndividualApp` is the only app;
   routes are `/claims`, `/claims/:id`, `/calls`, `/contacts`, `/contacts/:id`.
 - `prisma/` — schema and migrations at the repo root.
@@ -30,9 +29,8 @@ makes outbound calls to insurers on the user's behalf.
 
 Business accounts and dashboards, role selection, Google Calendar booking, generic
 tasks/calendar/knowledge/questions/personal-assistant features, agent autonomy
-settings, intro calls, business hours/closures, WhatsApp/Resend fallback messaging
-(config only — legacy service code remains but is inert without env vars), push
-notification subscriptions, and the `calendar.events` Google OAuth scope.
+settings, intro calls, business hours/closures, the generic task scheduler,
+Resend/WhatsApp fallback messaging, and the `calendar.events` Google OAuth scope.
 
 Shared call infrastructure (Conversation/Message models, transcripts, consent and
 AI-disclosure handling) is intentionally preserved — the voice pipeline depends on it.
@@ -48,21 +46,13 @@ Tests run against a real PostgreSQL database. All commands from the **repo root*
    `DATABASE_URL="$TEST_DATABASE_URL" npx prisma migrate deploy`
 4. Check that the new schema landed:
    `docker exec phone-agent-postgres-test psql -U phoneagent -d phone_agent_test -c '\d "PushSubscription"' -c '\d "Call"'`
-   (Call must show outcome, outcomeSummary, confirmedAt, confirmationRef, taskId.)
+   (Call must show outcome, outcomeSummary, confirmedAt, confirmationRef.)
 5. Run: `pnpm --filter @workspace/api-server test` and `pnpm typecheck`
 
 `vitest.setup.ts` refuses to run unless `TEST_DATABASE_URL` is set and its database name ends in `_test`,
 and it overrides `DATABASE_URL` with it, so tests can never touch your dev or prod database.
 
 ## Settings
-
-### Scheduler Configuration
-
-- `SCHEDULER_STALE_HOURS` (default: 24) - Hours after which a task is considered stale and won't be triggered
-- `SCHEDULER_MAX_ATTEMPTS` (default: 3) - Maximum number of retry attempts for a task notification
-- `SCHEDULER_CLAIM_TTL_MS` (default: 300000) - Time in milliseconds after which a stuck claim is released (5 minutes)
-- `CALL_SCHEDULER_POLL_MS` (default: 30000) - Poll interval in milliseconds for the call scheduler (30 seconds)
-- `CALL_SCHEDULER_AUTO_DIAL` (default on) - Set to `0` to stop agent-placed calls globally
 
 ### Timezone Settings
 
@@ -81,7 +71,3 @@ See `.env.example` for the full list. Required for core functionality:
 - `TWILIO_ALLOWED_NUMBERS` - dial allowlist; keep it restrictive until a per-user
   destination policy replaces it
 - `TWILIO_OWNER_NUMBER` - handoff destination
-
-Optional/legacy (inert unless configured): `RESEND_API_KEY`, `MAIL_FROM`, `APP_URL`,
-`DEFAULT_COUNTRY_CODE`, `WHATSAPP_*` — these only power the old fallback-messaging
-path that ClaimMate no longer exposes in the UI.

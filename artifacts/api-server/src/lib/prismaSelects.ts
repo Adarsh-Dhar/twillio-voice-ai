@@ -22,7 +22,7 @@ export const contactCardSelectWithPhone = {
 } as const;
 
 /**
- * Sources include - for queries/tasks that reference source messages
+ * Sources include - for queries that reference source messages
  */
 export const sourcesInclude = {
   sources: {

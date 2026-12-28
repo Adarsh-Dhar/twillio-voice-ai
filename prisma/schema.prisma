@@ -40,11 +40,7 @@ model Account {
   businessHoursJson         String?
   agentAutoAnswer           Boolean            @default(false)
   agentMode                 Boolean            @default(false)
-  declineRetryDelayMin      Int                @default(30)
-  declineMaxRetries         Int                @default(2)
-  emailFallback             Boolean            @default(true)
   contactEmail              String?
-  allowFallbackMessage      Boolean            @default(false)
   digestMode                String             @default("daily")
   digestHour                Int                @default(18)
   lastDigestAt              DateTime?
@@ -66,7 +62,6 @@ model Account {
   ownerInfo                 OwnerInfo[]
   contactFilesOwned         ContactFile[]      @relation("ContactFileOwner")
   contactFiles              ContactFile[]      @relation("ContactFileContact")
-  outboundMessages          OutboundMessage[]
   approvalRules             ApprovalRule[]
   handoffs                  Handoff[]
   promptLessons             PromptLesson[]
@@ -74,7 +69,6 @@ model Account {
   queries                   Query[]
   relationshipsAsBusiness   Relationship[]     @relation("RelBusiness")
   relationshipsAsIndividual Relationship[]     @relation("RelIndividual")
-  tasks                     Task[]
 
   @@index([ownerId])
   @@index([ownerId, isService])
@@ -101,7 +95,6 @@ model Conversation {
   history                 History[]
   messages                Message[]
   queries                 Query[]
-  tasks                   Task[]
 
   @@index([contactId])
   @@index([contactId, status])
@@ -186,7 +179,6 @@ model Message {
   call             Call?                    @relation(fields: [callId], references: [id])
   conversation     Conversation             @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   querySources     QuerySourceMessage[]
-  taskSources      TaskSourceMessage[]
 
   @@unique([relationshipId, seq])
   @@index([relationshipId, seq])
@@ -202,58 +194,6 @@ model History {
   updatedAt      DateTime     @updatedAt
   conversationId String
   conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-}
-
-model Task {
-  id                 String              @id @default(cuid())
-  title              String
-  description        String?
-  status             String              @default("suggested")
-  priority           String              @default("normal")
-  dueDate            DateTime?
-  confidence         Float               @default(1.0)
-  source             String              @default("agent")
-  createdAt          DateTime            @default(now())
-  updatedAt          DateTime            @updatedAt
-  completedAt        DateTime?
-  conversationId     String
-  contactId          String
-  googleEtag         String?
-  googleEventId      String?
-  lastSyncedAt       DateTime?
-  callTriggeredAt    DateTime?
-  parentTaskId       String?
-  kind               String              @default("call")
-  meta               Json?
-  callAttempts       Int                 @default(0)
-  declineCount       Int                 @default(0)
-  lastAttemptAt      DateTime?
-  nextAttemptAt      DateTime?
-  schedulerClaimedAt DateTime?
-  schedulerStatus    String              @default("pending")
-  calls              Call[]
-  contact            Account             @relation(fields: [contactId], references: [id], onDelete: Cascade)
-  conversation       Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  sources            TaskSourceMessage[]
-
-  @@index([conversationId])
-  @@index([contactId])
-  @@index([status])
-  @@index([googleEventId])
-  @@index([schedulerStatus, nextAttemptAt])
-  @@index([parentTaskId])
-  @@index([contactId, kind, status])
-}
-
-model TaskSourceMessage {
-  id        String  @id @default(cuid())
-  taskId    String
-  messageId String
-  role      String
-  message   Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
-  task      Task    @relation(fields: [taskId], references: [id], onDelete: Cascade)
-
-  @@unique([taskId, messageId, role])
 }
 
 model Query {
@@ -320,7 +260,6 @@ model Call {
   confirmedAt       DateTime?
   outcome           String?
   outcomeSummary    String?
-  taskId            String?
   individualId      String?
   businessId        String?
   initiatedBy       String?
@@ -334,14 +273,12 @@ model Call {
   qualityAt         DateTime?
   contact           Account      @relation(fields: [contactId], references: [id], onDelete: Cascade)
   conversation      Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  task              Task?        @relation(fields: [taskId], references: [id])
   messages          Message[]
 
   @@index([conversationId])
   @@index([contactId])
   @@index([status])
   @@index([calleeAccountId])
-  @@index([taskId])
   @@index([individualId])
   @@index([businessId])
   // Partial unique index to handle NULL values correctly
@@ -420,23 +357,6 @@ model BusinessClosure {
 
   @@index([businessId, startsAt])
   @@index([businessId, endsAt])
-}
-
-model OutboundMessage {
-  id        String   @id @default(cuid())
-  ownerId   String
-  contactId String?
-  taskId    String?
-  audience  String
-  channel   String
-  status    String
-  error     String?
-  createdAt DateTime @default(now())
-  owner     Account  @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-
-  @@index([taskId, audience, status, createdAt])
-  @@index([contactId, audience, status, createdAt])
-  @@index([ownerId, createdAt])
 }
 
 model ApprovalRule {

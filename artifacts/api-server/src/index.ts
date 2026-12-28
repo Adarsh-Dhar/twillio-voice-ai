@@ -7,7 +7,6 @@ import app from "./app";
 import { logger } from "./lib/logger";
 import { requireTestModeOrExit } from "./lib/testMode";
 import { attachVoiceStreams } from "./services/voice";
-import { startCallScheduler } from "./services/callScheduler";
 import type { Server } from "http";
 
 // ---------------------------------------------------------------------------
@@ -50,11 +49,6 @@ requireTestModeOrExit();
 
 const server = app.listen(port, () => {
   logger.info({ port }, "Server listening");
-
-  // Start the call-due scheduler — watches scheduled follow-up calls
-  // (e.g. claim call-backs) and notifies connected browser tabs when it's
-  // time to call a contact.
-  startCallScheduler();
 }) as Server;
 
 attachVoiceStreams(server);

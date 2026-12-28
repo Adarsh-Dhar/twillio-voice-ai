@@ -62,8 +62,6 @@ export interface Call {
   confirmedAt?: string | null;
   /** @nullable */
   confirmationRef?: string | null;
-  /** @nullable */
-  taskId?: string | null;
 }
 
 export type QueryStatus = typeof QueryStatus[keyof typeof QueryStatus];
@@ -84,84 +82,6 @@ export interface Query {
   urgent: boolean;
   /** @nullable */
   callId?: string | null;
-}
-
-export type TaskStatus = typeof TaskStatus[keyof typeof TaskStatus];
-
-
-export const TaskStatus = {
-  suggested: 'suggested',
-  open: 'open',
-  in_progress: 'in_progress',
-  done: 'done',
-  cancelled: 'cancelled',
-} as const;
-
-export type TaskPriority = typeof TaskPriority[keyof typeof TaskPriority];
-
-
-export const TaskPriority = {
-  low: 'low',
-  normal: 'normal',
-  high: 'high',
-} as const;
-
-export type TaskKind = typeof TaskKind[keyof typeof TaskKind];
-
-
-export const TaskKind = {
-  appointment: 'appointment',
-  bring: 'bring',
-  pay: 'pay',
-  submit: 'submit',
-  follow_up: 'follow_up',
-  call: 'call',
-  reminder: 'reminder',
-  other: 'other',
-} as const;
-
-/**
- * @nullable
- */
-export type TaskMeta = { [key: string]: unknown } | null;
-
-export type TaskSchedulerStatus = typeof TaskSchedulerStatus[keyof typeof TaskSchedulerStatus];
-
-
-export const TaskSchedulerStatus = {
-  pending: 'pending',
-  claimed: 'claimed',
-  done: 'done',
-  exhausted: 'exhausted',
-  stale: 'stale',
-} as const;
-
-export interface Task {
-  id: string;
-  title: string;
-  /** @nullable */
-  description?: string | null;
-  status: TaskStatus;
-  priority: TaskPriority;
-  /** @nullable */
-  dueDate?: string | null;
-  confidence: number;
-  source: string;
-  createdAt: string;
-  updatedAt: string;
-  /** @nullable */
-  completedAt?: string | null;
-  kind: TaskKind;
-  /** @nullable */
-  meta?: TaskMeta;
-  /** @nullable */
-  parentTaskId?: string | null;
-  callAttempts: number;
-  /** @nullable */
-  lastAttemptAt?: string | null;
-  /** @nullable */
-  nextAttemptAt?: string | null;
-  schedulerStatus: TaskSchedulerStatus;
 }
 
 export interface Contact {
