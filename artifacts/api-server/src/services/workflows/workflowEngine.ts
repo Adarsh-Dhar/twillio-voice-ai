@@ -344,7 +344,50 @@ export async function processWorkflowEvent(event: WorkflowEvent): Promise<Workfl
       }
     }
 
-    if (!decisionBeforeAcknowledgement && !terminalClose && !disputeFromSettlement) {
+    // A dispute-resolution event completes the dispute step — but only when a
+    // real dispute on this claim has actually reached resolved/withdrawn.
+    const disputeResolution =
+      activeStep.stepCode === "dispute" && event.type === "claim.dispute_resolved";
+
+    if (disputeResolution) {
+      const disputeId = typeof event.data?.disputeId === "string" ? event.data.disputeId : null;
+      const resolvedDispute =
+        disputeId !== null &&
+        (await tx.claimDispute.findFirst({
+          where: {
+            id: disputeId,
+            claimId: event.claimId,
+            status: { in: ["resolved", "withdrawn"] },
+          },
+          select: { id: true },
+        })) !== null;
+      if (!resolvedDispute) {
+        return {
+          outcome: "ignored",
+          reason: "claim.dispute_resolved does not apply to the active dispute step",
+          instance,
+        };
+      }
+    }
+
+    // Once a partial-settlement dispute has opened the dispute-resolution
+    // window (settlement completed, dispute active), a further
+    // claim.dispute_opened must not close it — only claim.dispute_resolved
+    // can. The rejected-claim pathway is unaffected: there the settlement
+    // step was skipped, and opening the dispute satisfies the step.
+    const reopenDuringSettlementDispute =
+      activeStep.stepCode === "dispute" &&
+      event.type === "claim.dispute_opened" &&
+      ordered.some((s) => s.stepCode === "settlement" && s.status === "completed");
+    if (reopenDuringSettlementDispute) {
+      return {
+        outcome: "ignored",
+        reason: "dispute already open — awaiting claim.dispute_resolved",
+        instance,
+      };
+    }
+
+    if (!decisionBeforeAcknowledgement && !terminalClose && !disputeFromSettlement && !disputeResolution) {
       const defStep = defByCode.get(activeStep.stepCode);
       const triggerMatch = defStep?.triggerType === event.type;
       const hasTrigger = typeof defStep?.triggerType === "string" && defStep.triggerType.length > 0;
@@ -406,26 +449,28 @@ export async function processWorkflowEvent(event: WorkflowEvent): Promise<Workfl
         disputeStep.status = "pending";
       }
 
-      // 2. Complete the settlement review step — its successor is now the
-      //    dispute step, whose SLA starts with activation.
+      // 2. Complete the settlement review step. Its successor is the revived
+      //    dispute step, which stays ACTIVE for the dispute-resolution window
+      //    — the 72h SLA starts now and this same claim.dispute_opened event
+      //    must NOT complete it. The dispute step only completes on
+      //    claim.dispute_resolved once the dispute is actually resolved or
+      //    withdrawn, then the workflow continues to resolution.
       if (!(await completeActiveStep(ctx, activeStep))) {
         return { outcome: "ignored", reason: "settlement step is no longer active", instance };
       }
-      activeStep = ordered.find((s) => s.status === "active");
-      if (!activeStep) return { outcome: "applied", instance: await reload() };
+      return { outcome: "applied", instance: await reload() };
+    }
 
-      // 3. Dispatch the same event against the dispute step — claim
-      //    .dispute_opened is its trigger, so the dispute completes and the
-      //    workflow continues to resolution, exactly like the rejected-claim
-      //    journey.
-      const disputeDef = defByCode.get(activeStep.stepCode);
-      if (disputeDef?.triggerType === event.type) {
-        const conditions = await evaluateStepConditions(
-          disputeDef.completionConditions ?? null, event.claimId, tx,
-        );
-        if (conditions.satisfied) {
-          await completeActiveStep(ctx, activeStep);
-        }
+    if (disputeResolution) {
+      const defStep = defByCode.get(activeStep.stepCode);
+      const conditions = await evaluateStepConditions(
+        defStep?.completionConditions ?? null, event.claimId, tx,
+      );
+      if (!conditions.satisfied) {
+        return { outcome: "deferred", reason: "step completion conditions not satisfied", instance };
+      }
+      if (!(await completeActiveStep(ctx, activeStep))) {
+        return { outcome: "ignored", reason: "active step is no longer active", instance };
       }
       return { outcome: "applied", instance: await reload() };
     }
@@ -447,6 +492,7 @@ export async function processWorkflowEvent(event: WorkflowEvent): Promise<Workfl
  *   insurer.acknowledged → under_review
  *   insurer.decision     → approved | partially_approved | rejected
  *   settlement.received  → paid ONLY when paymentConfirmed === true
+ *   claim.dispute_resolved → resolved (guarded by canTransition)
  *   claim.closed         → closed
  *   claim.submitted      → submitted
  * A settlement offer alone never marks the claim paid or resolved.
@@ -472,6 +518,10 @@ async function maybeTransitionClaimStatus(tx: Tx, claimId: string, stepCode: str
         target = "paid";
         description = "Payment confirmed received";
       }
+      break;
+    case "claim.dispute_resolved":
+      target = "resolved";
+      description = "Dispute resolved";
       break;
     case "claim.closed":
       target = "closed";

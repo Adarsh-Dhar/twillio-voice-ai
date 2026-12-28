@@ -57,6 +57,21 @@ function instanceAtSettlement() {
   };
 }
 
+/** After dispute_opened: settlement done, dispute-resolution window active. */
+function instanceAtDispute() {
+  return {
+    id: "inst-1", claimId: "c1", workflowDefinitionId: "def-1",
+    currentStage: "dispute", status: "active",
+    steps: [
+      step("s5", "insurer_acknowledgement", "completed"),
+      step("s6", "insurer_decision", "completed"),
+      step("s7", "settlement", "completed"),
+      step("s8", "dispute", "active"),
+      step("s9", "resolution", "pending"),
+    ],
+  };
+}
+
 function sqlOf(call: unknown[]): string {
   const first = call[0] as unknown;
   return Array.isArray(first) ? first.join("") : String(first);
@@ -70,6 +85,11 @@ function mockInstance(inst: any) {
 const DISPUTE_EVENT = {
   claimId: "c1", type: "claim.dispute_opened", source: "user" as const,
   data: { disputeId: "dsp-1", disputeType: "partial_settlement" },
+};
+
+const RESOLVED_EVENT = {
+  claimId: "c1", type: "claim.dispute_resolved", source: "user" as const,
+  data: { disputeId: "dsp-1", outcome: "resolved" },
 };
 
 describe("dispute opened during settlement review", () => {
@@ -86,7 +106,7 @@ describe("dispute opened during settlement review", () => {
     });
   });
 
-  it("completes settlement, activates then completes dispute, and continues to resolution", async () => {
+  it("completes settlement and activates dispute — the 72h window stays open", async () => {
     mockInstance(instanceAtSettlement());
     const result = await processWorkflowEvent(DISPUTE_EVENT);
 
@@ -94,20 +114,49 @@ describe("dispute opened during settlement review", () => {
     const updates = tx.workflowInstanceStep.update.mock.calls.map((c) => c[0]);
     // Settlement review completed.
     expect(updates).toContainEqual({ where: { id: "s7" }, data: expect.objectContaining({ status: "completed" }) });
-    // The skipped dispute step was revived (skipped → pending → active → completed).
+    // The skipped dispute step was revived (skipped → pending → active).
     expect(updates).toContainEqual({ where: { id: "s8" }, data: { status: "pending" } });
     expect(updates).toContainEqual({ where: { id: "s8" }, data: expect.objectContaining({ status: "active" }) });
-    expect(updates).toContainEqual({ where: { id: "s8" }, data: expect.objectContaining({ status: "completed" }) });
-    // Resolution is now the active step — the workflow continues forward.
-    expect(updates).toContainEqual({ where: { id: "s9" }, data: expect.objectContaining({ status: "active" }) });
+    // The dispute step must NOT complete on dispute_opened — the SLA window
+    // is still running.
+    expect(updates).not.toContainEqual({ where: { id: "s8" }, data: expect.objectContaining({ status: "completed" }) });
+    // Resolution stays pending — the workflow waits inside the dispute stage.
+    expect(updates.find((u) => u.where.id === "s9" && u.data.status === "active")).toBeUndefined();
     // The dispute SLA (72h) was started on activation.
     expect(startSLA).toHaveBeenCalledWith(tx, expect.objectContaining({
       workflowInstanceStepId: "s8", slaHours: 72,
     }));
-    // Step history preserved: settlement and dispute both recorded as completed.
+    expect(tx.workflowInstance.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ currentStage: "dispute" }) }),
+    );
+  });
+
+  it("a second dispute_opened does not close the open dispute window", async () => {
+    mockInstance(instanceAtDispute());
+    const result = await processWorkflowEvent(DISPUTE_EVENT);
+    expect(result?.outcome).toBe("ignored");
+    expect(tx.workflowInstanceStep.update).not.toHaveBeenCalled();
+  });
+
+  it("claim.dispute_resolved completes the dispute step and activates resolution", async () => {
+    mockInstance(instanceAtDispute());
+    const result = await processWorkflowEvent(RESOLVED_EVENT);
+
+    expect(result?.outcome).toBe("applied");
+    const updates = tx.workflowInstanceStep.update.mock.calls.map((c) => c[0]);
+    expect(updates).toContainEqual({ where: { id: "s8" }, data: expect.objectContaining({ status: "completed" }) });
+    expect(updates).toContainEqual({ where: { id: "s9" }, data: expect.objectContaining({ status: "active" }) });
     expect(tx.workflowInstance.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ currentStage: "resolution" }) }),
     );
+  });
+
+  it("ignores dispute_resolved when no resolved/withdrawn dispute exists", async () => {
+    mockInstance(instanceAtDispute());
+    tx.claimDispute.findFirst.mockResolvedValue(null);
+    const result = await processWorkflowEvent(RESOLVED_EVENT);
+    expect(result?.outcome).toBe("ignored");
+    expect(tx.workflowInstanceStep.update).not.toHaveBeenCalled();
   });
 
   it("ignores dispute_opened when no matching dispute exists", async () => {

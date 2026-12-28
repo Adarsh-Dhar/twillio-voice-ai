@@ -143,6 +143,35 @@ router.post("/:disputeId/confirm", asyncHandler(async (req, res) => {
   res.sendStatus(204);
 }, "Failed to confirm dispute"));
 
+/**
+ * Mark a dispute resolved or withdrawn. The status change and the durable
+ * claim.dispute_resolved workflow event commit in ONE transaction, so the
+ * dispute-resolution step can never close without the workflow being notified.
+ */
+router.post("/:disputeId/resolve", asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  const dispute = await ownedDispute(claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  const outcome = req.body?.outcome === "withdrawn" ? "withdrawn" : "resolved";
+  if (dispute.status === "resolved" || dispute.status === "withdrawn") {
+    res.status(409).json({ error: `Dispute already ${dispute.status}` }); return;
+  }
+  await prisma.$transaction(async (tx) => {
+    await tx.claimDispute.update({ where: { id: dispute.id }, data: { status: outcome } });
+    await tx.claimEvent.create({
+      data: { claimId: claim.id, type: "edit", summary: `Dispute ${outcome}`, data: { source: "user", disputeId: dispute.id } },
+    });
+    await enqueueWorkflowEvent(tx, {
+      claimId: claim.id,
+      type: "claim.dispute_resolved",
+      source: "user",
+      idempotencyKey: `claim.dispute_resolved:${claim.id}:${dispute.id}`,
+      payload: { disputeId: dispute.id, outcome },
+    });
+  });
+  res.sendStatus(204);
+}, "Failed to resolve dispute"));
+
 router.get("/:disputeId/line-items", asyncHandler(async (req, res) => {
   const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
   if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }

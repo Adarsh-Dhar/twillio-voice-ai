@@ -13,6 +13,7 @@ export const WORKFLOW_EVENTS = [
   "settlement.received",
   "claim.closed",
   "claim.dispute_opened",
+  "claim.dispute_resolved",
   // Cashless lifecycle events — also backend-derived only.
   "preauth.received",
   "treatment.completed",

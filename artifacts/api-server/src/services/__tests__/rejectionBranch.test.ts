@@ -11,6 +11,7 @@ const { tx, prisma } = vi.hoisted(() => {
     workflowInstanceStep: { update: vi.fn() },
     workflowStep: { findMany: vi.fn() },
     claim: { findUnique: vi.fn(), update: vi.fn() },
+    claimDispute: { findFirst: vi.fn() },
   };
   return { tx, prisma: { $transaction: vi.fn((fn: any) => fn(tx)) } };
 });
@@ -77,6 +78,7 @@ describe("insurer decision branches", () => {
     vi.clearAllMocks();
     tx.workflowStep.findMany.mockResolvedValue(REIMBURSEMENT_DEF);
     tx.claim.findUnique.mockResolvedValue({ status: "under_review" });
+    tx.claimDispute.findFirst.mockResolvedValue({ id: "dsp-1" });
     tx.$queryRaw.mockImplementation(async (...args: unknown[]) => {
       const sql = sqlOf(args);
       if (sql.includes('FROM "Claim"')) return [{ id: "c1" }];
@@ -123,6 +125,29 @@ describe("insurer decision branches", () => {
     expect(updates).toContainEqual({ where: { id: "s-resolution" }, data: expect.objectContaining({ status: "active" }) });
   });
 
+  it("claim.dispute_resolved completes an open dispute step and activates resolution", async () => {
+    mockInstance(AT_DISPUTE());
+    tx.claim.findUnique.mockResolvedValue({ status: "dispute" });
+    await processWorkflowEvent({
+      claimId: "c1", type: "claim.dispute_resolved", source: "user",
+      data: { disputeId: "dsp-1", outcome: "resolved" },
+    });
+    const updates = tx.workflowInstanceStep.update.mock.calls.map((c) => c[0]);
+    expect(updates).toContainEqual({ where: { id: "s-dispute" }, data: expect.objectContaining({ status: "completed" }) });
+    expect(updates).toContainEqual({ where: { id: "s-resolution" }, data: expect.objectContaining({ status: "active" }) });
+  });
+
+  it("claim.dispute_resolved is ignored when the dispute is not resolved/withdrawn", async () => {
+    mockInstance(AT_DISPUTE());
+    tx.claimDispute.findFirst.mockResolvedValue(null);
+    const result = await processWorkflowEvent({
+      claimId: "c1", type: "claim.dispute_resolved", source: "user",
+      data: { disputeId: "dsp-1", outcome: "resolved" },
+    });
+    expect(result?.outcome).toBe("ignored");
+    expect(tx.workflowInstanceStep.update).not.toHaveBeenCalled();
+  });
+
   it("claim.closed terminates the workflow from the dispute stage, skipping resolution", async () => {
     mockInstance(AT_DISPUTE());
     tx.claim.findUnique.mockResolvedValue({ status: "rejected" });
@@ -137,9 +162,11 @@ describe("insurer decision branches", () => {
     );
   });
 
-  it("claim.dispute_opened is a trusted workflow event type", () => {
+  it("dispute lifecycle events are trusted workflow event types", () => {
     expect(WORKFLOW_EVENTS).toContain("claim.dispute_opened");
     expect(isWorkflowEventType("claim.dispute_opened")).toBe(true);
+    expect(WORKFLOW_EVENTS).toContain("claim.dispute_resolved");
+    expect(isWorkflowEventType("claim.dispute_resolved")).toBe(true);
   });
 });
 
