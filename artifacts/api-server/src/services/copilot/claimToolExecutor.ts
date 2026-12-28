@@ -3,6 +3,13 @@ import { isClaimTool, type ClaimToolName } from "./claimTools";
 import { proposeClaimAction } from "../actions/actionService";
 import { createAppealDraft } from "../disputes/appealVersioning";
 import { computeSettlement } from "../disputes/settlementCalculator";
+import { assessClaimCoverage } from "../policies/policyApplicability";
+import { comparePolicyVersions } from "../policies/policyComparator";
+import { getLatestAssessment, runReadinessAssessment } from "../readiness/readinessEngine";
+import { getClaimCapabilities } from "../integrations/integrationManager";
+import { getPartyResponsibilities } from "../coordination/partyDirectory";
+import { getWorkflowStatus } from "../workflows/workflowHistory";
+import { findEscalations } from "../workflows/escalationEngine";
 import type { ClaimContext } from "./claimContext";
 
 export interface Citation {
@@ -272,6 +279,80 @@ export async function executeClaimTool(
         data: { actionId: action.id, title: action.title, status: action.status, created, note: "Action was proposed for your approval." },
         citations: [{ type: "action" as const, id: action.id, label: action.title }],
       };
+    }
+
+    case "evaluate_policy_coverage": {
+      const versionId = typeof args.versionId === "string" ? args.versionId : undefined;
+      const result = await assessClaimCoverage({ claimId, versionId, persist: true });
+      if (!result) {
+        return { ok: true, data: { assessment: null, note: "No policy linked or no policy version available. Run policy analysis first." }, citations: [] };
+      }
+      return {
+        ok: true,
+        data: result,
+        citations: result.sources.slice(0, 10).map((s, i) => ({
+          type: "policy" as const,
+          id: `rule-src-${i}`,
+          label: `Policy source${s.clause ? ` (${s.clause})` : ""}${s.page ? ` p.${s.page}` : ""}`,
+          fileId: s.documentId ?? null,
+          page: s.page ?? null,
+        })),
+      };
+    }
+
+    case "assess_claim_readiness": {
+      const run = args.run === true;
+      const latest = await getLatestAssessment(claimId);
+      if (!run && latest) {
+        return {
+          ok: true,
+          data: { assessment: latest, note: "Latest stored assessment. Pass {\"run\": true} to re-evaluate now." },
+          citations: [{ type: "event" as const, id: latest.id, label: `Readiness v${latest.assessmentVersion}: ${latest.readinessStatus}` }],
+        };
+      }
+      const result = await runReadinessAssessment({ claimId, triggerEvent: "copilot" });
+      if (!result) return { ok: false, citations: [], error: "Readiness assessment failed" };
+      return {
+        ok: true,
+        data: result.report,
+        citations: [{ type: "event" as const, id: result.assessmentId, label: `Readiness v${result.assessmentVersion}: ${result.readinessStatus} (${result.readinessScore}/100)` }],
+      };
+    }
+
+    case "compare_policy_versions": {
+      const a = typeof args.a === "string" ? args.a : "";
+      const b = typeof args.b === "string" ? args.b : "";
+      if (!a || !b) return { ok: false, citations: [], error: "a and b (policy version ids) are required" };
+      const comparison = await comparePolicyVersions(a, b);
+      if (!comparison) return { ok: false, citations: [], error: "Versions not found or belong to different policies" };
+      return {
+        ok: true,
+        data: comparison,
+        citations: [
+          { type: "policy" as const, id: a, label: `Policy v${comparison.fromVersion}` },
+          { type: "policy" as const, id: b, label: `Policy v${comparison.toVersion}` },
+        ],
+      };
+    }
+
+    case "get_insurer_capabilities": {
+      const caps = await getClaimCapabilities(claimId);
+      const integrations = caps?.integrations ?? [];
+      return {
+        ok: true,
+        data: caps ?? { integrations: [], note: "No insurer integration configured" },
+        citations: integrations.slice(0, 5).map((i) => ({ type: "party" as const, id: i.integrationId, label: `Integration: ${i.insurerName ?? i.adapterKey}` })),
+      };
+    }
+
+    case "get_workflow_status": {
+      const status = await getWorkflowStatus(claimId);
+      return { ok: true, data: status ?? { status: "no_workflow", note: "No active workflow instance — one starts automatically on claim events" }, citations: [{ type: "event" as const, id: claimId, label: "Workflow status" }] };
+    }
+
+    case "get_escalation_recommendations": {
+      const escalations = await findEscalations(claimId);
+      return { ok: true, data: { escalations, note: "These are recommendations only — approving them creates actions; external contact still needs your authorization." }, citations: [{ type: "event" as const, id: claimId, label: `${escalations.length} escalation candidate(s)` }] };
     }
 
     case "draft_claim_appeal": {

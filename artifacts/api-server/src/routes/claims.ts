@@ -20,9 +20,15 @@ import claimPartiesRouter from "./claimParties";
 import claimDisputesRouter from "./claimDisputes";
 import claimCopilotRouter from "./claimCopilot";
 import claimEvidenceRouter from "./claimEvidence";
+import claimReadinessRouter from "./readiness";
+import claimCoordinationRouter from "./claimCoordination";
+import claimIntegrationsRouter from "./claimIntegrations";
+import claimValuationRouter from "./claimValuation";
+import claimWorkflowRouter from "./claimWorkflow";
 import { resolveCallTarget } from "../services/parties/partyResolution";
 import { extractProposedActions } from "../services/actions/actionExtractor";
 import { proposeClaimAction } from "../services/actions/actionService";
+import { scheduleReadinessReassessment } from "../services/readiness/readinessEngine";
 
 // Mounted at /claims (individual accounts only). Every /:claimId route checks ownership.
 const router: IRouter = Router();
@@ -103,6 +109,11 @@ router.use("/:claimId/parties", claimPartiesRouter);
 router.use("/:claimId/disputes", claimDisputesRouter);
 router.use("/:claimId/copilot", claimCopilotRouter);
 router.use("/:claimId/evidence", claimEvidenceRouter);
+router.use("/:claimId/readiness", claimReadinessRouter);
+router.use("/:claimId/coordination", claimCoordinationRouter);
+router.use("/:claimId/integrations", claimIntegrationsRouter);
+router.use("/:claimId/valuation", claimValuationRouter);
+router.use("/:claimId/workflow", claimWorkflowRouter);
 
 router.get("/:claimId", asyncHandler(async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -137,6 +148,10 @@ router.patch("/:claimId", asyncHandler(async (req, res) => {
       where: { id: claim.id },
       data: { ...data, events: { create: { type: "edit", summary: `You edited ${changes.map((c) => c.field).join(", ")}`, data: { source: "user", changes } } } },
     });
+    // Claim facts changed (type, amount, dates) — re-run readiness checks.
+    if (changes.some((c) => ["claimType", "claimAmount", "status", "policyNumber"].includes(c.field))) {
+      scheduleReadinessReassessment(claim.id, "claim.updated");
+    }
   }
   res.sendStatus(204);
 }, "Failed to save claim"));
@@ -202,6 +217,7 @@ router.post("/:claimId/documents", upload.single("file"), asyncHandler(async (re
   await prisma.contactFile.create({
     data: { ownerId: req.userId!, contactId: claim.contactId, claimId: claim.id, filename: check.filename, mimeType: check.mimeType, size: req.file!.size, data: new Uint8Array(req.file!.buffer) },
   });
+  scheduleReadinessReassessment(claim.id, "document.uploaded");
   res.sendStatus(201);
 }, "Failed to upload file"));
 
@@ -341,6 +357,8 @@ router.post("/:claimId/analyze", limit("analyze", 10), asyncHandler(async (req, 
     },
   });
   res.json({ analysis, skipped, extractionFailures, facts: factsResult, clauses: clausesResult, evidenceCreated, actionsProposed });
+  // New facts/evidence arrived — re-assess readiness in the background.
+  scheduleReadinessReassessment(claim.id, "analysis.completed");
 }, "Failed to analyze claim"));
 
 /** Save the policyholder's edits to the appeal draft, or revert to the AI draft. */

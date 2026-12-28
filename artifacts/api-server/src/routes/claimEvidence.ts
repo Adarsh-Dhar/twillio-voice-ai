@@ -1,6 +1,7 @@
 import { Router, type IRouter } from "express";
 import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
+import { scheduleReadinessReassessment } from "../services/readiness/readinessEngine";
 
 // Mounted at /claims/:claimId/evidence — res.locals.claim is set by the parent router.
 const router: IRouter = Router({ mergeParams: true });
@@ -79,6 +80,7 @@ router.patch("/:id", asyncHandler(async (req, res) => {
   await event(res.locals.claim.id, `Evidence requirement updated: ${updated.title}`, {
     evidenceId: updated.id, changes: Object.keys(data),
   });
+  if (data.status !== undefined) scheduleReadinessReassessment(res.locals.claim.id, "evidence.updated");
   res.json(updated);
 }, "Failed to update evidence requirement"));
 
@@ -123,6 +125,7 @@ router.post("/:id/link-document", asyncHandler(async (req, res) => {
   await event(claim.id, `Evidence linked: ${updated.title} ← ${file.filename}`, {
     evidenceId: updated.id, fileId: file.id,
   });
+  scheduleReadinessReassessment(claim.id, "evidence.linked");
   res.json(updated);
 }, "Failed to link document"));
 
@@ -141,6 +144,7 @@ router.post("/:id/verify", asyncHandler(async (req, res) => {
     },
   });
   await event(res.locals.claim.id, `Evidence verified: ${updated.title}`, { evidenceId: updated.id });
+  scheduleReadinessReassessment(res.locals.claim.id, "evidence.verified");
   res.json(updated);
 }, "Failed to verify evidence"));
 
@@ -155,6 +159,7 @@ router.post("/:id/reject", asyncHandler(async (req, res) => {
     data: { status: "rejected", reviewNotes: reason.slice(0, 5000), verifiedAt: null, verifiedBy: null },
   });
   await event(res.locals.claim.id, `Evidence rejected: ${updated.title}`, { evidenceId: updated.id, reason });
+  scheduleReadinessReassessment(res.locals.claim.id, "evidence.rejected");
   res.json(updated);
 }, "Failed to reject evidence"));
 
@@ -171,6 +176,7 @@ router.post("/:id/not-applicable", asyncHandler(async (req, res) => {
     },
   });
   await event(res.locals.claim.id, `Evidence marked not applicable: ${updated.title}`, { evidenceId: updated.id });
+  scheduleReadinessReassessment(res.locals.claim.id, "evidence.not_applicable");
   res.json(updated);
 }, "Failed to mark evidence not applicable"));
 

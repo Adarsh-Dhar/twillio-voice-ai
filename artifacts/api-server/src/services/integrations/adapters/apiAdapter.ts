@@ -1,0 +1,88 @@
+import type { InsurerAdapter, AdapterCapabilities } from "../insurerAdapter";
+import { ALL_CAPABILITIES_OFF, unsupported } from "../insurerAdapter";
+import { resolveCredential } from "../security/integrationCredentials";
+
+/**
+ * Generic authorized-API adapter. Capabilities and endpoints come from the
+ * integration's non-secret `configuration`; secrets are resolved through the
+ * credential store by reference only.
+ */
+export class ApiAdapter implements InsurerAdapter {
+  readonly adapterKey = "api";
+  readonly integrationType = "api" as const;
+  readonly capabilities: AdapterCapabilities;
+
+  constructor(
+    readonly insurerId: string,
+    private readonly configuration: Record<string, unknown> | null,
+    private readonly credentialReference: string | null,
+  ) {
+    const caps = (configuration?.capabilities ?? {}) as Partial<AdapterCapabilities>;
+    this.capabilities = { ...ALL_CAPABILITIES_OFF, ...caps };
+  }
+
+  private get baseUrl(): string | null {
+    const url = this.configuration?.baseUrl;
+    return typeof url === "string" && url.startsWith("https://") ? url : null;
+  }
+
+  private async authHeaders(): Promise<Record<string, string>> {
+    if (!this.credentialReference) return {};
+    const secret = await resolveCredential(this.credentialReference);
+    if (!secret) throw new Error("Integration credential is not available in the secret store");
+    return { Authorization: `Bearer ${secret}` };
+  }
+
+  private async call(endpoint: string, body?: unknown): Promise<Record<string, unknown>> {
+    if (!this.baseUrl) throw new Error("API adapter has no configured baseUrl");
+    const headers = await this.authHeaders();
+    const res = await fetch(`${this.baseUrl}${endpoint}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`Insurer API error ${res.status}: ${text.slice(0, 300)}`);
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return typeof parsed === "object" && parsed !== null ? parsed as Record<string, unknown> : { result: parsed };
+    } catch {
+      return { result: text };
+    }
+  }
+
+  async checkEligibility(input: { claimId: string; policyNumber?: string | null }) {
+    if (!this.capabilities.eligibility) return unsupported("eligibility not supported by this integration");
+    const path = typeof this.configuration?.eligibilityEndpoint === "string" ? this.configuration.eligibilityEndpoint : "/eligibility";
+    return { supported: true, ...(await this.call(path, { policyNumber: input.policyNumber })) };
+  }
+
+  async submitClaim(input: { claimId: string }) {
+    if (!this.capabilities.claimSubmission) return unsupported("claim submission not supported by this integration");
+    const path = typeof this.configuration?.submissionEndpoint === "string" ? this.configuration.submissionEndpoint : "/claims";
+    return { supported: true, ...(await this.call(path, { claimId: input.claimId })) };
+  }
+
+  async getClaimStatus(externalClaimId: string) {
+    if (!this.capabilities.claimStatus) return unsupported("claim status not supported by this integration");
+    const tpl = typeof this.configuration?.statusEndpoint === "string" ? this.configuration.statusEndpoint : "/claims/{id}/status";
+    const path = tpl.replace("{id}", encodeURIComponent(externalClaimId));
+    return { supported: true, ...(await this.call(path)) };
+  }
+
+  async uploadDocument(input: { claimId: string; externalClaimId?: string | null; document: { filename: string } }) {
+    if (!this.capabilities.documentUpload) return unsupported("document upload not supported by this integration");
+    const path = typeof this.configuration?.documentEndpoint === "string" ? this.configuration.documentEndpoint : "/documents";
+    return { supported: true, ...(await this.call(path, { claimId: input.claimId, externalClaimId: input.externalClaimId, filename: input.document.filename })) };
+  }
+
+  async getSettlement(externalClaimId: string) {
+    if (!this.capabilities.settlementDetails) return unsupported("settlement details not supported by this integration");
+    const tpl = typeof this.configuration?.settlementEndpoint === "string" ? this.configuration.settlementEndpoint : "/claims/{id}/settlement";
+    const path = tpl.replace("{id}", encodeURIComponent(externalClaimId));
+    return { supported: true, ...(await this.call(path)) };
+  }
+
+  createPreAuthorization() { return Promise.resolve(unsupported("pre-authorization not supported by this integration")); }
+}

@@ -8,7 +8,10 @@ import claimsRouter from "./claims";
 import policiesRouter from "./policies";
 import questionsRouter from "./questions";
 import notificationsRouter from "./notifications";
+import insurersRouter from "./insurers";
 import twilioRouter from "./twilioWebhooks";
+import externalSharesRouter from "./externalShares";
+import integrationsRouter from "./integrations";
 import { requireAuth } from "../lib/authMiddleware";
 import { requireIndividual } from "../lib/roles";
 import { asyncHandler } from "../lib/asyncHandler";
@@ -19,6 +22,8 @@ const router: IRouter = Router();
 router.use(healthRouter);
 router.use(authRouter);
 router.use(twilioRouter);
+// Public secure-share endpoints — gated by high-entropy tokens only.
+router.use("/share", externalSharesRouter);
 
 // ── Protected routes (require authentication) ─────────────────────────────
 router.use(asyncHandler(requireAuth, "Authentication failed"));
@@ -28,6 +33,8 @@ router.use(asyncHandler(requireAuth, "Authentication failed"));
 // locally owned insurer records and never require their own login.
 router.use("/claims", requireIndividual, claimsRouter);
 router.use("/policies", requireIndividual, policiesRouter);
+router.use("/insurers", requireIndividual, insurersRouter);
+router.use("/integrations", requireIndividual, integrationsRouter);
 router.use("/calls", requireIndividual, callsRouter);
 // Questions stay mounted: the voice agent escalates live questions to the
 // owner mid-call and LiveQuestionModal answers them through this router.

@@ -190,6 +190,7 @@ export async function indexPolicyDocument(policyId: string, fileId: string) {
             sourceFileId: fileId,
             clauseNumber: clause.clauseNumber,
             title: clause.title.slice(0, 500),
+            category: clause.category && CLAUSE_CATEGORIES.includes(clause.category as (typeof CLAUSE_CATEGORIES)[number]) ? clause.category : null,
             clauseText: clause.quote,
             aiSummary: clause.summary || null,
             pageNumber: verification.found ? verification.pageNumber : clause.page,

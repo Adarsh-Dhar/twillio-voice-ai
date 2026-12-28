@@ -467,6 +467,9 @@ model ContactFile {
   owner             Account           @relation("ContactFileOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   contact           Account           @relation("ContactFileContact", fields: [contactId], references: [id], onDelete: Cascade)
   pages             DocumentPage[]
+  policyVersions    PolicyVersion[] @relation("PolicyVersionDocument")
+  expenseItems      MedicalExpenseItem[]
+  deductionSources  SettlementDeduction[] @relation("DeductionSourceDocument")
   facts             ExtractedFact[]
   policyClauses     PolicyClause[]
   actionSources     ClaimAction[]     @relation("ActionSourceFile")
@@ -513,6 +516,17 @@ model Claim {
   copilotConversations ClaimCopilotConversation[]
   notifications    NotificationOutbox[]
   appealDrafts     AppealDraft[]
+  coverageAssessments CoverageAssessment[]
+  readinessAssessments ClaimReadinessAssessment[]
+  partyAccessGrants PartyAccessGrant[]
+  externalShares   ExternalShare[]
+  documentRequests DocumentRequest[]
+  workflowInstances WorkflowInstance[]
+  valuationRuns    ValuationRun[]
+  expenseItems     MedicalExpenseItem[]
+  externalClaimRefs ExternalClaimReference[]
+  integrationEvents IntegrationEvent[]
+  slaClocks        SLAClock[]
 
   @@index([contactId])
   @@index([ownerId])
@@ -533,14 +547,41 @@ model ClaimEvent {
   sourcedActions ClaimAction[] @relation("ActionSourceEvent")
 }
 
+model InsurerDirectory {
+  id               String   @id @default(cuid())
+  legalName        String
+  displayName      String?
+  jurisdiction     String?
+  organizationCode String?  @unique
+  website          String?
+  status           String   @default("active")
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  policies         InsurancePolicy[]
+  readinessTemplates ReadinessTemplate[]
+  integrations      InsurerIntegration[]
+
+  @@index([jurisdiction])
+  @@index([status])
+}
+
 model InsurancePolicy {
   id               String   @id @default(cuid())
   ownerId          String
   insurerContactId String
 
+  insurerDirectoryId String?
+  insurerDirectory   InsurerDirectory? @relation(fields: [insurerDirectoryId], references: [id], onDelete: SetNull)
+
   policyNumber     String?
   policyType       String?
   policyholderName String?
+
+  product          String?
+  plan             String?
+  jurisdiction     String?
 
   effectiveFrom    DateTime?
   effectiveTo      DateTime?
@@ -559,9 +600,102 @@ model InsurancePolicy {
   claims         Claim[]
   documents      ContactFile[]  @relation("PolicyFiles")
   clauses        PolicyClause[]
+  versions       PolicyVersion[]
 
   @@unique([ownerId, insurerContactId, policyNumber])
   @@index([ownerId])
+  @@index([insurerDirectoryId])
+}
+
+model PolicyVersion {
+  id                String    @id @default(cuid())
+  policyId          String
+  versionNumber     Int
+  effectiveFrom     DateTime?
+  effectiveTo       DateTime?
+  documentId        String?
+
+  versionStatus     String    @default("current") // current | superseded | draft
+  supersedesVersionId String?
+  analysisSnapshot  Json?     // structure outline, classification, pipeline stats
+
+  createdAt         DateTime  @default(now())
+
+  policy            InsurancePolicy  @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  document          ContactFile?     @relation("PolicyVersionDocument", fields: [documentId], references: [id], onDelete: SetNull)
+  supersedesVersion PolicyVersion?   @relation("PolicyVersionChain", fields: [supersedesVersionId], references: [id], onDelete: SetNull)
+  supersededBy      PolicyVersion[]  @relation("PolicyVersionChain")
+
+  coverageRules     CoverageRule[]
+  dependencies      PolicyDependency[]
+  coverageAssessments CoverageAssessment[]
+
+  @@unique([policyId, versionNumber])
+  @@index([policyId, versionStatus])
+  @@index([documentId])
+}
+
+model CoverageRule {
+  id                String   @id @default(cuid())
+  policyVersionId   String
+  clauseId          String?
+
+  ruleType          String // coverage | exclusion | waiting_period | sub_limit | deductible | co_payment | deadline | condition | other
+  condition         Json?    // applicability conditions, e.g. {"treatment":"...","minDays":...}
+  outcome           String   @default("unknown") // covered | excluded | conditional | limit_applies | unknown
+  amountLimit       Decimal? @db.Decimal(14, 2)
+  percentageLimit   Decimal? @db.Decimal(7, 4)
+  currency          String   @default("INR")
+  applicability     String?  @db.Text
+  sourceReferences  Json?    // [{documentId, page, clause, quote}]
+  verificationStatus String  @default("unverified") // unverified | verified | needs_review
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  policyVersion     PolicyVersion @relation(fields: [policyVersionId], references: [id], onDelete: Cascade)
+  clause            PolicyClause? @relation(fields: [clauseId], references: [id], onDelete: SetNull)
+  assessments       CoverageAssessment[]
+
+  @@index([policyVersionId, ruleType])
+  @@index([clauseId])
+}
+
+model PolicyDependency {
+  id                  String   @id @default(cuid())
+  policyVersionId     String
+  sourceClauseId      String
+  dependentClauseId   String
+  relationshipType    String   // depends_on | modifies | limits | overrides | cross_reference
+
+  createdAt           DateTime @default(now())
+
+  policyVersion       PolicyVersion @relation(fields: [policyVersionId], references: [id], onDelete: Cascade)
+  sourceClause        PolicyClause  @relation("DependencySource", fields: [sourceClauseId], references: [id], onDelete: Cascade)
+  dependentClause     PolicyClause  @relation("DependencyDependent", fields: [dependentClauseId], references: [id], onDelete: Cascade)
+
+  @@unique([policyVersionId, sourceClauseId, dependentClauseId, relationshipType])
+  @@index([policyVersionId])
+}
+
+model CoverageAssessment {
+  id            String   @id @default(cuid())
+  claimId       String
+  policyVersionId String?
+
+  assessment    String // covered | potentially_covered | excluded | requires_review | unknown
+  confidence    Float    @default(0)
+  rulesEvaluated Json?
+  explanation   String?  @db.Text
+  sources       Json?
+
+  createdAt     DateTime @default(now())
+
+  claim         Claim          @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  policyVersion PolicyVersion? @relation(fields: [policyVersionId], references: [id], onDelete: SetNull)
+  rules         CoverageRule[] @relation
+
+  @@index([claimId, createdAt])
 }
 
 model PolicyClause {
@@ -571,6 +705,7 @@ model PolicyClause {
 
   clauseNumber       String?
   title              String?
+  category           String?
   clauseText         String   @db.Text
   aiSummary          String?  @db.Text
   pageNumber         Int?
@@ -584,6 +719,10 @@ model PolicyClause {
   policy     InsurancePolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
   sourceFile ContactFile?     @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
   disputes   ClaimDispute[]
+  coverageRules CoverageRule[]
+  sourceDependencies    PolicyDependency[] @relation("DependencySource")
+  dependentDependencies PolicyDependency[] @relation("DependencyDependent")
+  settlementDeductions SettlementDeduction[]
 
   @@index([policyId])
   @@index([sourceFileId])
@@ -658,6 +797,9 @@ model ClaimParty {
   actions              ClaimAction[]                @relation("ActionResponsibleParty")
   evidenceRequirements ClaimEvidenceRequirement[]   @relation("EvidenceResponsibleParty")
   calls                Call[]
+  accessGrants         PartyAccessGrant[]
+  externalShares       ExternalShare[]
+  documentRequests     DocumentRequest[]
 
   @@index([claimId, role])
 }
@@ -769,6 +911,9 @@ model ClaimDispute {
 
   lineItems SettlementLineItem[]
   appeals   AppealDraft[]
+  deductions SettlementDeduction[]
+  valuationRuns ValuationRun[]
+  expenseItems MedicalExpenseItem[]
 
   @@index([claimId, status])
 }
@@ -883,4 +1028,442 @@ model NotificationOutbox {
 
   @@index([status, availableAt])
   @@index([ownerId])
+}
+
+model ReadinessTemplate {
+  id               String   @id @default(cuid())
+  jurisdiction     String?
+  claimType        String?  // cashless | reimbursement | pre_authorization | post_hospitalization | generic
+  insurerDirectoryId String?
+  policyProduct    String?
+  requirements     Json     // [{code,title,category,severity,description,responsibleRole,dueInDays}]
+  version          Int      @default(1)
+  effectiveFrom    DateTime?
+  effectiveTo      DateTime?
+  status           String   @default("active") // active | retired
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  insurerDirectory InsurerDirectory? @relation(fields: [insurerDirectoryId], references: [id], onDelete: SetNull)
+  assessments      ClaimReadinessAssessment[]
+
+  @@index([claimType, jurisdiction])
+  @@index([insurerDirectoryId])
+  @@index([status])
+}
+
+model ClaimReadinessAssessment {
+  id               String   @id @default(cuid())
+  claimId          String
+  policyVersionId  String?
+  templateId       String?
+
+  assessmentVersion Int     @default(1)
+  readinessStatus   String  @default("needs_attention") // ready | needs_attention | not_ready
+  readinessScore    Int     @default(0)
+  blockerCount      Int     @default(0)
+  warningCount      Int     @default(0)
+  assessmentSnapshot Json?  // full report snapshot for history
+
+  triggerEvent      String?  // what caused this assessment
+
+  createdAt         DateTime @default(now())
+
+  claim             Claim              @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  template          ReadinessTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  checks            ClaimReadinessCheck[]
+
+  @@index([claimId, createdAt])
+}
+
+model ClaimReadinessCheck {
+  id             String   @id @default(cuid())
+  assessmentId   String
+
+  ruleCode       String
+  category       String   // policy_eligibility | documentation | claim_information | consistency | submission_requirements
+  status         String   // passed | failed | warning | needs_review | not_applicable
+  severity       String   @default("warning") // blocker | warning | info
+  description    String   @db.Text
+  sourceReferences Json?
+  recommendedAction String? @db.Text
+
+  createdAt      DateTime @default(now())
+
+  assessment     ClaimReadinessAssessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+
+  @@index([assessmentId, category])
+  @@index([assessmentId, status])
+}
+
+// ── Phase 4: multi-party coordination ──────────────────────────────────────
+
+model PartyAccessGrant {
+  id          String    @id @default(cuid())
+  claimId     String
+  partyId     String
+
+  accessType  String    // view | upload | communicate
+  scope       String    @default("contact_only") // contact_only | upload_requested_documents | view_shared_documents | view_specific_claim_status | receive_action_updates
+  grantedBy   String
+  grantedAt   DateTime  @default(now())
+  expiresAt   DateTime?
+  revokedAt   DateTime?
+
+  createdAt   DateTime  @default(now())
+
+  claim       Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  party       ClaimParty @relation(fields: [partyId], references: [id], onDelete: Cascade)
+
+  @@index([claimId, partyId])
+  @@index([partyId])
+}
+
+model ExternalShare {
+  id            String    @id @default(cuid())
+  claimId       String
+  partyId       String?
+
+  tokenHash     String    @unique
+  resourceType  String    // document_request | document | claim_status
+  resourceId    String
+  permissions   String    @default("upload") // upload | view | upload+view
+  purpose       String?
+
+  expiresAt     DateTime?
+  revokedAt     DateTime?
+  usedAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  claim         Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  party         ClaimParty? @relation(fields: [partyId], references: [id], onDelete: SetNull)
+
+  @@index([claimId])
+  @@index([resourceType, resourceId])
+}
+
+model DocumentRequest {
+  id            String    @id @default(cuid())
+  claimId       String
+  partyId       String?
+  requirementId String?   // optional link to ClaimEvidenceRequirement.code? kept as string ref
+
+  title         String
+  description   String?   @db.Text
+  documentType  String?   // expected document kind hint
+  status        String    @default("pending") // pending | shared | fulfilled | expired | cancelled
+  dueAt         DateTime?
+
+  sourceFileId  String?   // fulfilled-by document once uploaded via share link
+  requestedBy   String?
+  fulfilledAt   DateTime?
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  claim         Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  party         ClaimParty? @relation(fields: [partyId], references: [id], onDelete: SetNull)
+
+  @@index([claimId, status])
+  @@index([partyId])
+}
+
+// ── Phase 5: insurer integration hub ───────────────────────────────────────
+
+model InsurerIntegration {
+  id               String   @id @default(cuid())
+  insurerDirectoryId String?
+  insurerContactId String?  // link to owner's insurer Account contact
+
+  integrationType  String   // manual | voice | api | edi | sftp
+  adapterKey       String
+  status           String   @default("configured") // configured | sandbox | active | disabled | error
+  environment      String   @default("sandbox")    // sandbox | production
+  capabilities     Json     // {eligibility, preAuthorization, claimSubmission, documentUpload, claimStatus, supplementaryDocuments, settlementDetails}
+  configuration    Json?    // non-secret config only
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  insurerDirectory InsurerDirectory? @relation(fields: [insurerDirectoryId], references: [id], onDelete: SetNull)
+  credentials      IntegrationCredential[]
+  externalClaims   ExternalClaimReference[]
+  events           IntegrationEvent[]
+
+  @@index([insurerDirectoryId])
+  @@index([status])
+}
+
+model IntegrationCredential {
+  id                   String    @id @default(cuid())
+  integrationId        String
+
+  credentialReference  String    // reference into the secret manager — NEVER the secret itself
+  credentialType       String    // api_key | oauth | basic | certificate | portal
+  expiresAt            DateTime?
+  lastRotatedAt        DateTime?
+  status               String    @default("active") // active | expired | revoked
+
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  integration          InsurerIntegration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+
+  @@index([integrationId])
+}
+
+model ExternalClaimReference {
+  id                  String    @id @default(cuid())
+  claimId             String
+  integrationId       String
+
+  externalClaimId     String
+  externalPolicyId    String?
+  externalStatus      String?
+  lastSynchronizedAt  DateTime?
+
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  claim               Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  integration         InsurerIntegration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+
+  @@unique([integrationId, externalClaimId])
+  @@index([claimId])
+}
+
+model IntegrationEvent {
+  id               String    @id @default(cuid())
+  integrationId    String
+  claimId          String?
+
+  eventType        String
+  externalEventId  String?
+  payloadHash      String?
+  payload          Json?     // normalized, non-secret payload snapshot
+  processingStatus String    @default("received") // received | processed | failed | ignored
+  receivedAt       DateTime  @default(now())
+  processedAt      DateTime?
+  lastError        String?
+
+  claim            Claim?    @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  integration      InsurerIntegration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+
+  @@unique([integrationId, externalEventId])
+  @@index([claimId])
+  @@index([processingStatus])
+}
+
+// ── Phase 6: settlement valuation ──────────────────────────────────────────
+
+model MedicalExpenseItem {
+  id               String    @id @default(cuid())
+  claimId          String
+  documentId       String?
+  disputeId        String?
+
+  description      String
+  normalizedCategory String  // room | surgery | medicine | diagnostic | equipment | professional_fee | consumable | hospital_charge | other
+  procedureCode    String?
+  quantity         Decimal?  @db.Decimal(12, 2)
+  unit             String?
+  claimedAmount    Decimal   @db.Decimal(14, 2)
+  currency         String    @default("INR")
+  serviceDate      DateTime?
+  provider         String?
+  sourcePage       Int?
+  verificationStatus String  @default("unverified")
+
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  claim            Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  document         ContactFile? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  dispute          ClaimDispute? @relation(fields: [disputeId], references: [id], onDelete: SetNull)
+  deductions       SettlementDeduction[]
+
+  @@index([claimId])
+  @@index([disputeId])
+}
+
+model SettlementDeduction {
+  id               String    @id @default(cuid())
+  disputeId        String
+  expenseItemId    String?
+
+  deductionCategory String  // room_rent_cap | co_payment | deductible | sub_limit | non_payable | tariff | duplicate | unexplained | other
+  claimedAmount    Decimal   @db.Decimal(14, 2)
+  approvedAmount   Decimal   @db.Decimal(14, 2)
+  deductedAmount   Decimal   @db.Decimal(14, 2)
+  insurerReason    String?   @db.Text
+  policyClauseId   String?
+  sourceDocumentId String?
+  sourcePage       Int?
+  verificationStatus String  @default("unverified")
+
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  dispute          ClaimDispute @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  expenseItem      MedicalExpenseItem? @relation(fields: [expenseItemId], references: [id], onDelete: SetNull)
+  policyClause     PolicyClause? @relation(fields: [policyClauseId], references: [id], onDelete: SetNull)
+  sourceDocument   ContactFile? @relation("DeductionSourceDocument", fields: [sourceDocumentId], references: [id], onDelete: SetNull)
+
+  @@index([disputeId])
+  @@index([expenseItemId])
+}
+
+model CostBenchmarkDataset {
+  id               String    @id @default(cuid())
+  jurisdiction     String?
+  region           String?
+  procedureCode    String?
+  providerCategory String?
+  effectiveDate    DateTime?
+  expiryDate       DateTime?
+  source           String    // publisher / dataset name — must be legally usable data
+  sourceReliability String   @default("unverified") // official | licensed | aggregator | unverified
+
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  observations     CostBenchmarkObservation[]
+
+  @@index([jurisdiction, procedureCode])
+}
+
+model CostBenchmarkObservation {
+  id            String   @id @default(cuid())
+  datasetId     String
+
+  procedureCode String
+  region        String?
+  observedLow   Decimal  @db.Decimal(14, 2)
+  observedMedian Decimal @db.Decimal(14, 2)
+  observedHigh  Decimal  @db.Decimal(14, 2)
+  currency      String   @default("INR")
+  sampleSize    Int?
+  observedAt    DateTime?
+
+  createdAt     DateTime @default(now())
+
+  dataset       CostBenchmarkDataset @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+
+  @@index([procedureCode, region])
+}
+
+model ValuationRun {
+  id            String    @id @default(cuid())
+  claimId       String
+  disputeId     String?
+
+  status        String    @default("completed") // completed | partial | failed
+  inputSnapshot Json?
+  result        Json?
+
+  createdAt     DateTime  @default(now())
+
+  claim         Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  dispute       ClaimDispute? @relation(fields: [disputeId], references: [id], onDelete: SetNull)
+
+  @@index([claimId, createdAt])
+}
+
+// ── Phase 7: automated case management ─────────────────────────────────────
+
+model WorkflowDefinition {
+  id             String   @id @default(cuid())
+  name           String
+  claimType      String?  // cashless | reimbursement | generic
+  jurisdiction   String?
+  insurerId      String?  // InsurerDirectory id
+  policyProduct  String?
+  version        Int      @default(1)
+  status         String   @default("active") // active | retired
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  steps          WorkflowStep[]
+  instances      WorkflowInstance[]
+
+  @@index([claimType, status])
+}
+
+model WorkflowStep {
+  id                   String   @id @default(cuid())
+  workflowDefinitionId String
+
+  stepCode             String
+  name                 String
+  sequence             Int
+  triggerType          String?  // event name that can complete this step
+  completionConditions Json?
+  requiredActions      Json?
+  slaHours             Int?
+
+  createdAt            DateTime @default(now())
+
+  definition           WorkflowDefinition @relation(fields: [workflowDefinitionId], references: [id], onDelete: Cascade)
+  slas                 SLAClock[]
+
+  @@unique([workflowDefinitionId, stepCode])
+  @@index([workflowDefinitionId, sequence])
+}
+
+model WorkflowInstance {
+  id                   String   @id @default(cuid())
+  claimId              String
+  workflowDefinitionId String
+
+  currentStage         String?
+  status               String   @default("active") // active | paused | completed | cancelled
+  startedAt            DateTime @default(now())
+  completedAt          DateTime?
+
+  claim                Claim    @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  definition           WorkflowDefinition @relation(fields: [workflowDefinitionId], references: [id], onDelete: Restrict)
+  steps                WorkflowInstanceStep[]
+
+  @@index([claimId, status])
+}
+
+model WorkflowInstanceStep {
+  id           String    @id @default(cuid())
+  instanceId   String
+  stepCode     String
+
+  status       String    @default("pending") // pending | active | completed | skipped | blocked
+  startedAt    DateTime?
+  completedAt  DateTime?
+  blockingReason String? @db.Text
+
+  instance     WorkflowInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  @@unique([instanceId, stepCode])
+  @@index([instanceId, status])
+}
+
+model SLAClock {
+  id               String    @id @default(cuid())
+  claimId          String
+  workflowStepId   String?
+  workflowInstanceStepId String?
+
+  label            String?
+  startAt          DateTime  @default(now())
+  dueAt            DateTime
+  pausedAt         DateTime?
+  completedAt      DateTime?
+  status           String    @default("running") // running | paused | met | breached | cancelled
+
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  claim            Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  workflowStep     WorkflowStep? @relation(fields: [workflowStepId], references: [id], onDelete: SetNull)
+
+  @@index([claimId, status])
+  @@index([status, dueAt])
 }

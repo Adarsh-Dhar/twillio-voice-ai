@@ -24,6 +24,10 @@ Tool argument hints:
 - draft_claim_appeal: {"disputeId": "id or omit", "content": "full draft text"}
 - compare_settlement: {"disputeId": "id or omit"}
 - prepare_insurer_call: {} (prepares a briefing; never places a call)
+- evaluate_policy_coverage: {"versionId": "optional policy version id"} (deterministic rule evaluation)
+- assess_claim_readiness: {} (latest assessment) or {"run": true} (re-evaluate now)
+- compare_policy_versions: {"a": "version id", "b": "version id"}
+- get_insurer_capabilities / get_party_information / get_workflow_status / get_escalation_recommendations: {} (no args)
 
 Rules:
 - Use tools when the context summary is insufficient. Do not call the same tool twice with the same args.

@@ -2,27 +2,30 @@
 
 Code-only work stops here. Everything below needs your machine, credentials or a phone.
 
-## Already run (sandbox)
+## Already run (Mac, 2026-12-28, live Postgres on :5435)
 | Check | Result |
 |---|---|
-| Targeted claim, audio, Twilio, prompt and isolation tests (Prisma faked or unused) | 27 passed; the run still exits 1 with 3 unhandled errors because Prisma's engine is missing here |
-| API and frontend bundle builds | passed (re-verified after ClaimMate refactor) |
-| All migration SQL on an empty PostgreSQL 16, via psql | applied |
-| Strict typecheck | FAILS: pre-existing errors remain (frontend down to 1 in `TestCallWidget.tsx`; API count unchanged from original) |
-| `outboundRoutes.test.ts` after contact-route rewrite | 7 passed |
-| Full vitest suite | 361 passed / 24 failed / 1 skipped — failures are pre-existing service-level tests (callLifecycle, introCall, loopSweeper, reconcileTasks, extractionValidation, demoChatPrompt, hardening, callSchedulerFallback) untouched by this refactor |
+| `pnpm install --frozen-lockfile` | passed, lockfile up to date |
+| `pnpm run db:generate` | passed (Prisma Client 6.19.3) |
+| `pnpm run typecheck` | passed — libs + api-server + phone-agent, no errors |
+| `pnpm run build` | passed — api-server bundle + phone-agent Vite build |
+| `pnpm --filter @workspace/api-server test` | **176 passed / 0 failed** (30 files, ~15s) |
+| Reminder concurrency regression (`claimActions.test.ts`) | passed |
+| Settlement version concurrency regression (`settlementConcurrency.test.ts`) | passed |
+| Policy document search (`claimCopilotPolicySearch.test.ts`) | passed |
 
-## NOT RUN
-Full database-backed suite against a live test DB, `prisma migrate deploy`, browser UI,
-signup/login flow, manual insurer creation, claim creation, document upload/analysis,
-Gemini live session, Twilio call, transcript persistence.
+## NOT RUN (still needs manual verification)
+- Notification inbox in a real browser (persistent retrieval, unread counter, mark read/all read, refresh on new events)
+- Full claim journey end-to-end: policy upload → evidence extraction → claim creation → insurer call → action generation → reminder → settlement analysis → appeal
+- Live Gemini session and live Twilio call with real credentials
+- Transcript persistence during an actual call
 
 ## Credentials (in `.env`, never in chat or Git)
 `DATABASE_URL`, `TEST_DATABASE_URL` (name ends `_test`), `JWT_SECRET`, `GEMINI_API_KEY`, `GEMINI_LIVE_MODEL`,
 `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `TWILIO_ALLOWED_NUMBERS`, `TWILIO_OWNER_NUMBER`, `PUBLIC_BASE_URL`.
 Leave `GEMINI_LIVE_LANGUAGE_CODE` unset.
 
-## Commands (Node 22, pnpm 9.10, Docker)
+## Commands (Node 22+, pnpm 9.10, Docker)
     cp .env.example .env
     docker compose up -d postgres
     docker compose exec postgres createdb -U phoneagent phone_agent_test
@@ -46,6 +49,7 @@ Two terminals, plus a tunnel for Twilio (put its https URL in PUBLIC_BASE_URL):
 5. Try menu keys (`w` = half-second pause) against your own test menu.
 6. Correct and confirm every proposed field, then refresh.
 7. Archive, restore, and delete a claim.
+8. Notification inbox: trigger a reminder/settlement event, confirm it appears unread, mark read / mark all read, refresh the page and confirm persistence.
 
 ## Known limits
 - Menu keys are a fixed, pre-typed sequence sent before consent; the AI cannot hear the menu.

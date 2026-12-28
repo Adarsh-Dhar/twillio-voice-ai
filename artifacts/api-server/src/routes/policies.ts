@@ -6,6 +6,7 @@ import { checkUpload, MAX_FILE_BYTES } from "../services/contactFiles";
 import { READABLE_MIME } from "../services/claimmate";
 import { processDocumentFile } from "../services/documents/documentAnalyzer";
 import { indexPolicyDocument } from "../services/policies/clauseIndexer";
+import { logger } from "../lib/logger";
 import { getCoverageSummary } from "../services/policies/coverageAnalyzer";
 import { searchPolicyClauses } from "../services/policies/policyRetriever";
 import {
@@ -14,6 +15,15 @@ import {
   createPolicy,
   updatePolicy,
 } from "../services/policies/policyService";
+import {
+  ensureCurrentVersion,
+  createNewVersion,
+  listVersions,
+  recordPolicyVersionEvent,
+} from "../services/policies/policyVersioning";
+import { analyzePolicyVersion } from "../services/policies/policyKnowledgeService";
+import { comparePolicyVersions } from "../services/policies/policyComparator";
+import { assessClaimCoverage } from "../services/policies/policyApplicability";
 
 const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const router: IRouter = Router();
@@ -99,6 +109,17 @@ router.post("/:policyId/documents", upload.single("file"), asyncHandler(async (r
     id: file.id, filename: file.filename, mimeType: file.mimeType, data: new Uint8Array(file.data),
   });
   const indexed = await indexPolicyDocument(policy.id, file.id);
+
+  // Track the document as a policy version and kick off structured analysis.
+  const version = await ensureCurrentVersion(policy.id, file.id);
+  await recordPolicyVersionEvent(policy.id, `Policy document uploaded (v${version.versionNumber})`, {
+    source: "user", versionId: version.id, fileId: file.id,
+  });
+  setImmediate(() => {
+    analyzePolicyVersion(version.id).catch((err) =>
+      logger.warn({ err: (err as Error).message, versionId: version.id }, "policy analysis failed"),
+    );
+  });
   res.status(201).json({
     id: file.id,
     extraction: { status: processed.extraction.status, pages: processed.extraction.totalPages },
@@ -122,5 +143,94 @@ router.get("/:policyId/coverage", asyncHandler(async (_req, res) => {
   if (!coverage) { res.status(404).json({ error: "Policy not found" }); return; }
   res.json(coverage);
 }, "Failed to load coverage"));
+
+// ── Policy versions ────────────────────────────────────────────────────────
+
+router.get("/:policyId/versions", asyncHandler(async (_req, res) => {
+  res.json(await listVersions(res.locals.policy.id));
+}, "Failed to load policy versions"));
+
+/** Ensure a current version exists (used before first analysis). */
+router.post("/:policyId/versions", asyncHandler(async (req, res) => {
+  const policy = res.locals.policy;
+  const asNew = req.body?.newVersion === true;
+  const documentId = typeof req.body?.documentId === "string" ? req.body.documentId : null;
+  if (documentId) {
+    const file = await prisma.contactFile.findFirst({ where: { id: documentId, policyId: policy.id } });
+    if (!file) { res.status(404).json({ error: "Document not found on this policy" }); return; }
+  }
+  const version = asNew
+    ? await createNewVersion({
+        policyId: policy.id,
+        documentId,
+        effectiveFrom: typeof req.body?.effectiveFrom === "string" ? new Date(req.body.effectiveFrom) : null,
+        effectiveTo: typeof req.body?.effectiveTo === "string" ? new Date(req.body.effectiveTo) : null,
+      })
+    : await ensureCurrentVersion(policy.id, documentId);
+  await recordPolicyVersionEvent(policy.id, `Policy version ${version.versionNumber} ${asNew ? "created" : "initialised"}`, {
+    source: "user", versionId: version.id, versionNumber: version.versionNumber,
+  });
+  res.status(201).json(version);
+}, "Failed to create policy version"));
+
+/** Run the full analysis pipeline on a version: structure, rules, dependencies. */
+router.post("/:policyId/versions/:versionId/analyze", asyncHandler(async (req, res) => {
+  const policy = res.locals.policy;
+  const version = await prisma.policyVersion.findFirst({
+    where: { id: String(req.params.versionId), policyId: policy.id },
+  });
+  if (!version) { res.status(404).json({ error: "Policy version not found" }); return; }
+  const result = await analyzePolicyVersion(version.id);
+  res.json(result);
+}, "Failed to analyze policy version"));
+
+/** Compare two versions of this policy. */
+router.get("/:policyId/versions/compare", asyncHandler(async (req, res) => {
+  const policy = res.locals.policy;
+  const a = typeof req.query.a === "string" ? req.query.a : "";
+  const b = typeof req.query.b === "string" ? req.query.b : "";
+  if (!a || !b) { res.status(400).json({ error: "Query params a and b (version ids) are required" }); return; }
+  const [va, vb] = await Promise.all([
+    prisma.policyVersion.findFirst({ where: { id: a, policyId: policy.id } }),
+    prisma.policyVersion.findFirst({ where: { id: b, policyId: policy.id } }),
+  ]);
+  if (!va || !vb) { res.status(404).json({ error: "Version not found on this policy" }); return; }
+  const comparison = await comparePolicyVersions(va.id, vb.id);
+  res.json(comparison);
+}, "Failed to compare policy versions"));
+
+/** Deterministic coverage evaluation of a claim against this policy. */
+router.post("/:policyId/coverage-evaluate", asyncHandler(async (req, res) => {
+  const policy = res.locals.policy;
+  const claimId = typeof req.body?.claimId === "string" ? req.body.claimId : "";
+  if (!claimId) { res.status(400).json({ error: "claimId is required" }); return; }
+  const claim = await prisma.claim.findFirst({ where: { id: claimId, ownerId: req.userId! } });
+  if (!claim) { res.status(404).json({ error: "Claim not found" }); return; }
+  if (claim.policyId && claim.policyId !== policy.id) {
+    res.status(409).json({ error: "Claim is linked to a different policy" }); return;
+  }
+  const versionId = typeof req.body?.versionId === "string" ? req.body.versionId : null;
+  if (versionId) {
+    const v = await prisma.policyVersion.findFirst({ where: { id: versionId, policyId: policy.id } });
+    if (!v) { res.status(404).json({ error: "Policy version not found" }); return; }
+  }
+  const result = await assessClaimCoverage({ claimId: claim.id, versionId: versionId ?? undefined, persist: true });
+  if (!result) { res.status(404).json({ error: "No policy version available for evaluation" }); return; }
+  res.json(result);
+}, "Failed to evaluate coverage"));
+
+/** List coverage rules for a version. */
+router.get("/:policyId/versions/:versionId/rules", asyncHandler(async (req, res) => {
+  const policy = res.locals.policy;
+  const version = await prisma.policyVersion.findFirst({
+    where: { id: String(req.params.versionId), policyId: policy.id },
+  });
+  if (!version) { res.status(404).json({ error: "Policy version not found" }); return; }
+  res.json(await prisma.coverageRule.findMany({
+    where: { policyVersionId: version.id },
+    orderBy: { createdAt: "asc" },
+    include: { clause: { select: { clauseNumber: true, title: true, pageNumber: true } } },
+  }));
+}, "Failed to load coverage rules"));
 
 export default router;

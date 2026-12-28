@@ -1,0 +1,287 @@
+import { prisma } from "@workspace/db-prisma";
+import { normalizeText } from "../documents/sourceVerifier";
+import { versionForDate } from "./policyVersioning";
+
+/**
+ * Deterministic coverage evaluation. Gemini extracts rules; THIS module decides
+ * whether they apply to a claim — no model judgement on entitlement.
+ */
+
+export interface RuleEvaluation {
+  ruleId: string;
+  ruleType: string;
+  outcome: string;
+  result: "matched" | "not_matched" | "requires_review" | "excluded_hit" | "limit_applies";
+  detail: string;
+  verificationStatus: string;
+}
+
+export interface CoverageEvaluationResult {
+  assessment: "covered" | "potentially_covered" | "excluded" | "requires_review" | "unknown";
+  confidence: number;
+  rulesEvaluated: RuleEvaluation[];
+  explanation: string;
+  sources: { documentId: string | null; page: number | null; clause: string | null; quote: string | null }[];
+}
+
+const STOPWORDS = new Set(["the", "and", "for", "with", "any", "all", "are", "was", "were", "this", "that", "from", "under", "policy", "claim", "shall", "will"]);
+
+function keywords(text: string | null | undefined): Set<string> {
+  return new Set(
+    normalizeText(text ?? "")
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length > 2 && !STOPWORDS.has(t)),
+  );
+}
+
+function overlap(a: Set<string>, b: Set<string>): number {
+  let n = 0;
+  for (const t of a) if (b.has(t)) n++;
+  return n;
+}
+
+interface ClaimFactView {
+  key: string;
+  value: string;
+  verified: boolean;
+}
+
+function claimFactText(facts: ClaimFactView[], claim: { claimType: string | null; claimAmount: string | null; policyholder: string | null }): string {
+  return [
+    ...facts.map((f) => `${f.key} ${f.value}`),
+    claim.claimType ?? "",
+    claim.claimAmount ?? "",
+    claim.policyholder ?? "",
+  ].join(" ");
+}
+
+function toNumber(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string") {
+    const n = Number(v.replace(/[,%\s]/g, ""));
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+/** Find a date-ish fact value (admission/discharge/service date). */
+function findClaimDate(facts: ClaimFactView[]): Date | null {
+  const dateKeys = /date|admission|discharge|service|treatment|hospitali[sz]/i;
+  for (const f of facts) {
+    if (!dateKeys.test(f.key)) continue;
+    const d = new Date(f.value);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  return null;
+}
+
+function daysBetween(a: Date, b: Date): number {
+  return Math.floor((b.getTime() - a.getTime()) / 86_400_000);
+}
+
+function sourceOf(rule: { sourceReferences: unknown; clause?: { sourceFileId?: string | null; pageNumber?: number | null; clauseNumber?: string | null } | null }): CoverageEvaluationResult["sources"][number] {
+  const refs = Array.isArray(rule.sourceReferences) ? (rule.sourceReferences as Record<string, unknown>[]) : [];
+  const first = refs[0] ?? {};
+  return {
+    documentId: (first.documentId as string) ?? rule.clause?.sourceFileId ?? null,
+    page: (first.page as number) ?? rule.clause?.pageNumber ?? null,
+    clause: (first.clause as string) ?? rule.clause?.clauseNumber ?? null,
+    quote: (first.quote as string)?.slice(0, 500) ?? null,
+  };
+}
+
+/**
+ * Evaluate a claim against a policy version's coverage rules.
+ * Pure/deterministic: rule matching is keyword overlap, waiting periods are
+ * date arithmetic, amounts are numeric comparison.
+ */
+export async function evaluateClaimCoverage(opts: {
+  claimId: string;
+  versionId?: string;
+  at?: Date;
+}): Promise<CoverageEvaluationResult | null> {
+  const claim = await prisma.claim.findUnique({
+    where: { id: opts.claimId },
+    include: {
+      policy: true,
+      extractedFacts: { select: { factKey: true, normalizedValue: true, value: true, verificationStatus: true } },
+    },
+  });
+  if (!claim?.policyId) return null;
+
+  const at = opts.at ?? new Date();
+  const version = opts.versionId
+    ? await prisma.policyVersion.findUnique({ where: { id: opts.versionId } })
+    : await versionForDate(claim.policyId, at);
+  if (!version) return null;
+
+  const rules = await prisma.coverageRule.findMany({
+    where: { policyVersionId: version.id },
+    include: { clause: { select: { sourceFileId: true, pageNumber: true, clauseNumber: true } } },
+  });
+  if (rules.length === 0) {
+    return {
+      assessment: "unknown",
+      confidence: 0,
+      rulesEvaluated: [],
+      explanation: "No structured coverage rules have been extracted for this policy version yet. Run policy analysis first.",
+      sources: [],
+    };
+  }
+
+  const facts: ClaimFactView[] = claim.extractedFacts.map((f) => ({
+    key: f.factKey,
+    value: f.normalizedValue ?? (typeof f.value === "string" ? f.value : JSON.stringify(f.value) ?? ""),
+    verified: f.verificationStatus === "verified",
+  }));
+  const factText = claimFactText(facts, claim);
+  const factKeywords = keywords(factText);
+  const claimAmount = toNumber(claim.claimAmount) ?? facts.map((f) => /amount|claimed|bill|total/i.test(f.key) ? toNumber(f.value) : null).find((n) => n != null) ?? null;
+  const claimDate = findClaimDate(facts);
+  const policyStart = claim.policy?.effectiveFrom ?? version.effectiveFrom ?? null;
+
+  const evaluations: RuleEvaluation[] = [];
+  const sources: CoverageEvaluationResult["sources"] = [];
+  let excludedHits = 0;
+  let matchedCoverage = 0;
+  let needsReview = 0;
+  let limitChecks = 0;
+
+  for (const rule of rules) {
+    const ruleText = `${rule.applicability ?? ""} ${rule.ruleType} ${JSON.stringify(rule.condition ?? "")}`;
+    const ruleKeywords = keywords(ruleText);
+    const score = overlap(ruleKeywords, factKeywords);
+    const hasSubstance = ruleKeywords.size >= 2;
+    const matched = hasSubstance && score >= Math.min(2, ruleKeywords.size);
+
+    let result: RuleEvaluation["result"] = "not_matched";
+    let detail = "";
+
+    switch (rule.ruleType) {
+      case "exclusion":
+        if (matched && rule.outcome === "excluded") {
+          result = "excluded_hit";
+          excludedHits++;
+          detail = "Claim facts match this exclusion's subject matter.";
+        } else {
+          detail = "No matching claim facts for this exclusion.";
+        }
+        break;
+
+      case "coverage":
+        if (matched) {
+          result = "matched";
+          matchedCoverage++;
+          detail = "Claim facts match this coverage provision.";
+        } else {
+          detail = "No matching claim facts.";
+        }
+        break;
+
+      case "waiting_period": {
+        const cond = (rule.condition ?? {}) as Record<string, unknown>;
+        const days = toNumber(cond.waitingPeriodDays ?? cond.minDays ?? cond.periodDays);
+        if (days != null && claimDate && policyStart) {
+          const waited = daysBetween(policyStart, claimDate);
+          const appliesTo = typeof cond.appliesTo === "string" ? cond.appliesTo.toLowerCase() : "";
+          const preExisting = /pre.?existing|ped/i.test(appliesTo) || /pre.?existing/i.test(rule.applicability ?? "");
+          if (waited < days) {
+            result = preExisting ? "requires_review" : "not_matched";
+            detail = `Only ${waited} days elapsed since policy start; rule requires ${days} days${preExisting ? " (pre-existing condition — needs human review)" : ""}.`;
+            if (preExisting) needsReview++;
+          } else {
+            result = "matched";
+            matchedCoverage++;
+            detail = `Waiting period satisfied: ${waited} days elapsed, ${days} required.`;
+          }
+        } else {
+          result = "requires_review";
+          needsReview++;
+          detail = "Waiting-period rule found but claim/policy dates or the required period could not be determined deterministically.";
+        }
+        break;
+      }
+
+      case "deductible":
+      case "co_payment":
+      case "sub_limit": {
+        limitChecks++;
+        const amount = rule.amountLimit != null ? Number(rule.amountLimit) : null;
+        const pct = rule.percentageLimit != null ? Number(rule.percentageLimit) : null;
+        if (claimAmount != null && (amount != null || pct != null)) {
+          const threshold = amount ?? (claimAmount * (pct ?? 0)) / 100;
+          result = claimAmount > threshold ? "limit_applies" : "matched";
+          detail = amount != null
+            ? `Claim amount ${claimAmount} vs limit ${amount} ${rule.currency}.`
+            : `Claim amount ${claimAmount} vs ${pct}% of claimed.`;
+        } else {
+          result = "requires_review";
+          needsReview++;
+          detail = "Limit rule exists but claim amount or limit value is missing.";
+        }
+        break;
+      }
+
+      case "deadline":
+        result = "requires_review";
+        needsReview++;
+        detail = "Deadline provision — confirm applicable timeframe manually.";
+        break;
+
+      case "condition":
+        result = matched ? "matched" : "requires_review";
+        if (result === "requires_review") needsReview++;
+        detail = matched ? "Condition keywords overlap with claim facts." : "Condition could not be confirmed from claim facts.";
+        break;
+
+      default:
+        result = matched ? "matched" : "not_matched";
+        detail = matched ? "Relevant to claim facts." : "Not relevant to claim facts.";
+    }
+
+    evaluations.push({
+      ruleId: rule.id,
+      ruleType: rule.ruleType,
+      outcome: rule.outcome,
+      result,
+      detail,
+      verificationStatus: rule.verificationStatus,
+    });
+    const src = sourceOf(rule);
+    if (src.quote) sources.push(src);
+  }
+
+  // Aggregate deterministically.
+  let assessment: CoverageEvaluationResult["assessment"];
+  let confidence: number;
+  if (excludedHits > 0) {
+    assessment = "excluded";
+    confidence = Math.min(0.95, 0.6 + excludedHits * 0.1);
+  } else if (needsReview > evaluations.length * 0.5) {
+    assessment = "requires_review";
+    confidence = 0.4;
+  } else if (matchedCoverage > 0) {
+    assessment = needsReview > 0 ? "potentially_covered" : "covered";
+    confidence = Math.min(0.9, 0.5 + matchedCoverage * 0.08);
+  } else {
+    assessment = "unknown";
+    confidence = 0.3;
+  }
+
+  const verifiedRules = rules.filter((r) => r.verificationStatus === "verified" || r.verificationStatus === "ocr_matched").length;
+  const coverageConfidence = rules.length ? verifiedRules / rules.length : 0;
+  confidence = Math.round(confidence * (0.5 + coverageConfidence * 0.5) * 100) / 100;
+
+  const explanation =
+    assessment === "excluded"
+      ? `${excludedHits} exclusion provision(s) match the claim facts. Human review recommended before relying on this result.`
+      : assessment === "covered"
+        ? `${matchedCoverage} coverage provision(s) match the claim facts and no blocking conditions were found.`
+        : assessment === "potentially_covered"
+          ? "Coverage provisions match, but some conditions need manual confirmation."
+          : assessment === "requires_review"
+            ? "Too many policy conditions could not be evaluated deterministically; human review required."
+            : "No coverage rules could be matched to the claim facts.";
+
+  return { assessment, confidence, rulesEvaluated: evaluations, explanation, sources: sources.slice(0, 20) };
+}
