@@ -27,14 +27,6 @@ function payloadHash(payload: unknown): string {
   return createHash("sha256").update(JSON.stringify(payload ?? {})).digest("hex");
 }
 
-function isUniqueViolation(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    (err as { code?: string }).code === "P2002"
-  );
-}
-
 /**
  * Record an inbound integration event. Idempotent on
  * (integrationId, externalEventId) — safe across retries and concurrent
@@ -53,45 +45,40 @@ export async function recordIntegrationEvent(
 ) {
   const client = db as typeof prisma;
   const hash = payloadHash(opts.payload);
-  if (opts.externalEventId) {
-    const existing = await client.integrationEvent.findUnique({
-      where: {
-        integrationId_externalEventId: {
-          integrationId: opts.integrationId,
-          externalEventId: opts.externalEventId,
-        },
-      },
-    });
-    if (existing) return { event: existing, duplicate: true };
-  }
-  try {
-    const event = await client.integrationEvent.create({
-      data: {
-        integrationId: opts.integrationId,
-        claimId: opts.claimId ?? null,
-        eventType: opts.eventType,
-        externalEventId: opts.externalEventId ?? null,
-        payloadHash: hash,
-        payload: normalizeResponse(opts.payload) as object,
-        processingStatus: "received",
-      },
-    });
+  const data = {
+    integrationId: opts.integrationId,
+    claimId: opts.claimId ?? null,
+    eventType: opts.eventType,
+    externalEventId: opts.externalEventId ?? null,
+    payloadHash: hash,
+    payload: normalizeResponse(opts.payload) as object,
+    processingStatus: "received",
+  };
+  if (!opts.externalEventId) {
+    // No dedupe key — the (integrationId, externalEventId) unique constraint
+    // never conflicts on NULL, so a plain create is safe.
+    const event = await client.integrationEvent.create({ data });
     return { event, duplicate: false };
-  } catch (err) {
-    // Concurrent sync recorded the same external event first — idempotent.
-    if (opts.externalEventId && isUniqueViolation(err)) {
-      const existing = await client.integrationEvent.findUnique({
-        where: {
-          integrationId_externalEventId: {
-            integrationId: opts.integrationId,
-            externalEventId: opts.externalEventId,
-          },
-        },
-      });
-      if (existing) return { event: existing, duplicate: true };
-    }
-    throw err;
   }
+  // Atomic conflict-safe insert: ON CONFLICT DO NOTHING never raises a
+  // unique-violation, so the surrounding transaction stays usable even when
+  // a concurrent sync recorded the same external event first.
+  const inserted = await client.integrationEvent.createMany({
+    data: [data],
+    skipDuplicates: true,
+  });
+  const existing = await client.integrationEvent.findUnique({
+    where: {
+      integrationId_externalEventId: {
+        integrationId: opts.integrationId,
+        externalEventId: opts.externalEventId,
+      },
+    },
+  });
+  if (!existing) {
+    throw new Error("integration event conflict could not be resolved");
+  }
+  return { event: existing, duplicate: inserted.count === 0 };
 }
 
 /**
@@ -156,30 +143,21 @@ export async function syncClaimStatus(opts: {
   const mappedStatus =
     normalized.status !== "unknown" ? normalized.status : mapExternalStatus(result.rawStatus);
 
-  // Partner event ID when the adapter provides one; otherwise a stable
-  // hash of the normalized poll response keeps retries idempotent.
+  // Partner event ID when the adapter provides one. The poll-derived event
+  // id is computed INSIDE the transaction because it depends on the previous
+  // reference state (see below).
   const partnerEventId =
     (result as { externalEventId?: string | null; eventId?: string | null }).externalEventId ??
     (result as { eventId?: string | null }).eventId ??
     null;
-  const externalEventId = partnerEventId
-    ? `evt-${partnerEventId}`
-    : `poll-${createHash("sha256")
-        .update(
-          JSON.stringify({
-            externalClaimId,
-            rawStatus: result.rawStatus ?? null,
-            status: result.status ?? null,
-            mappedStatus,
-            settlementAmount: normalized.settlementAmount,
-            currency: normalized.currency,
-          }),
-        )
-        .digest("hex")}`;
 
   // 3. Commit all local changes atomically.
   try {
     return await prisma.$transaction(async (tx) => {
+      // Serialize concurrent syncs for the same claim — a second poll waits
+      // for the first to commit, then observes the fresh previous status.
+      await tx.$executeRaw`SELECT "id" FROM "Claim" WHERE "id" = ${opts.claimId} FOR UPDATE`;
+
       // Re-read the previous reference inside the transaction.
       const previous = await tx.externalClaimReference.findUnique({
         where: {
@@ -194,6 +172,40 @@ export async function syncClaimStatus(opts: {
         ? mapExternalStatus(previous.externalStatus)
         : null;
       const statusChanged = previousMapped !== mappedStatus;
+
+      // Event identity: a partner-provided ID always wins. Otherwise a poll
+      // hash — but a real status TRANSITION gets a transition-scoped
+      // identity (previous status, new status, previous sync timestamp) so
+      // oscillations like approved → rejected → approved don't collide with
+      // the earlier approved event. An unchanged status keeps the stable
+      // response hash, so identical consecutive polls generate no new
+      // IntegrationEvent rows.
+      let externalEventId: string;
+      if (partnerEventId) {
+        externalEventId = `evt-${partnerEventId}`;
+      } else {
+        const seed = statusChanged
+          ? {
+              externalClaimId,
+              transition: { from: previousMapped, to: mappedStatus },
+              previousSyncAt: previous?.lastSynchronizedAt?.toISOString() ?? null,
+              rawStatus: result.rawStatus ?? null,
+              status: result.status ?? null,
+              settlementAmount: normalized.settlementAmount,
+              currency: normalized.currency,
+            }
+          : {
+              externalClaimId,
+              rawStatus: result.rawStatus ?? null,
+              status: result.status ?? null,
+              mappedStatus,
+              settlementAmount: normalized.settlementAmount,
+              currency: normalized.currency,
+            };
+        externalEventId = `poll-${createHash("sha256")
+          .update(JSON.stringify(seed))
+          .digest("hex")}`;
+      }
 
       await tx.externalClaimReference.upsert({
         where: {
@@ -262,7 +274,11 @@ export async function syncClaimStatus(opts: {
         settlementAmount: normalized.settlementAmount,
         currency: normalized.currency,
       };
-      const idemBase = `${opts.claimId}:${integration.id}:${externalClaimId}:${mappedStatus}`;
+      // The outbox idempotency key is scoped by the same event identity, so
+      // a repeated transition (e.g. insurer flips back to a status
+      // ClaimMate already processed) enqueues a NEW workflow event instead
+      // of hitting the stale key of the earlier transition.
+      const idemBase = `${opts.claimId}:${integration.id}:${externalClaimId}:${externalEventId}`;
 
       // Verified insurer status feeds the durable workflow pipeline. The
       // engine reads event.data.decision, so decision events carry the exact
@@ -298,7 +314,7 @@ export async function syncClaimStatus(opts: {
           claimId: opts.claimId,
           type: "settlement.received",
           source: "integration",
-          idempotencyKey: `settlement.received:${opts.claimId}:${integration.id}:${externalClaimId}:paid`,
+          idempotencyKey: `settlement.received:${idemBase}`,
           payload: {
             integrationId: integration.id,
             paymentConfirmed: true,

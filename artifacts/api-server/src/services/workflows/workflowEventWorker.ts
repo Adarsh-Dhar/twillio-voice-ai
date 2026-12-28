@@ -109,6 +109,27 @@ async function markFailed(row: OutboxRow, err: unknown, now: Date) {
   });
 }
 
+/**
+ * A deferred event matched its step but was blocked (e.g. readiness not yet
+ * ready, completion conditions unmet). It is rescheduled with the same
+ * backoff/exhaustion policy as a failure — never silently marked processed.
+ */
+async function markDeferred(row: OutboxRow, reason: string, now: Date) {
+  const message = `deferred: ${reason}`.slice(0, 500);
+  const { exhausted, backoffMs: delay } = getWorkflowRetryDecision(row.attempts);
+  await prisma.workflowEventOutbox.update({
+    where: { id: row.id },
+    data: exhausted
+      ? { status: "dead", claimedAt: null, lastError: message }
+      : {
+          status: "failed",
+          claimedAt: null,
+          lastError: message,
+          availableAt: new Date(now.getTime() + delay),
+        },
+  });
+}
+
 export async function runWorkflowEventTick(now = new Date()): Promise<number> {
   if (running) return 0;
   running = true;
@@ -121,12 +142,21 @@ export async function runWorkflowEventTick(now = new Date()): Promise<number> {
         if (!isWorkflowEventType(row.eventType) || !isWorkflowEventSource(row.source)) {
           throw new Error(`invalid event type/source: ${row.eventType}/${row.source}`);
         }
-        await processWorkflowEvent({
+        const result = await processWorkflowEvent({
           claimId: row.claimId,
           type: row.eventType,
           source: row.source as "user" | "verified" | "system" | "integration",
           data: (row.payload ?? undefined) as Record<string, unknown> | undefined,
         });
+        if (result?.outcome === "deferred") {
+          // Matched the active step but blocked — reschedule deliberately
+          // instead of marking it processed and losing the event.
+          await markDeferred(row, result.reason ?? "deferred", now);
+          continue;
+        }
+        // "applied" and "ignored" are both terminal for this outbox row:
+        // ignored events did not match the active step and will not apply
+        // on retry either.
         await markProcessed(row.id);
         processed++;
       } catch (err) {

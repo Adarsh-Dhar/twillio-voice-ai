@@ -2,8 +2,10 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const { prisma, tx } = vi.hoisted(() => {
   const tx = {
+    $queryRaw: vi.fn(),
     insurerIntegration: { findUnique: vi.fn() },
     integrationCredential: { updateMany: vi.fn(), create: vi.fn() },
+    adminAuditEvent: { create: vi.fn() },
   };
   return {
     tx,
@@ -44,7 +46,7 @@ function drive(method: string, url: string, body: any = {}, params: any = {}) {
 describe("rotateIntegrationCredential", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    tx.insurerIntegration.findUnique.mockResolvedValue({ id: "int-1" });
+    tx.$queryRaw.mockResolvedValue([{ id: "int-1" }]);
     tx.integrationCredential.updateMany.mockResolvedValue({ count: 1 });
     tx.integrationCredential.create.mockImplementation(async ({ data, select }: any) => ({
       id: "cred-new", credentialType: data.credentialType, status: "active",
@@ -95,8 +97,19 @@ describe("rotateIntegrationCredential", () => {
     })).rejects.toThrow(/credentialType/);
   });
 
+  it("locks the parent integration row before revoking credentials", async () => {
+    await rotateIntegrationCredential("int-1", {
+      credentialReference: "env:NEW_INSURER_KEY",
+      credentialType: "api_key",
+    });
+    expect(tx.$queryRaw).toHaveBeenCalled();
+    const sql = JSON.stringify(tx.$queryRaw.mock.calls[0]);
+    expect(sql).toContain("InsurerIntegration");
+    expect(sql).toContain("FOR UPDATE");
+  });
+
   it("fails when the integration does not exist", async () => {
-    tx.insurerIntegration.findUnique.mockResolvedValue(null);
+    tx.$queryRaw.mockResolvedValue([]);
     await expect(rotateIntegrationCredential("ghost", {
       credentialReference: "env:X",
       credentialType: "api_key",
@@ -108,7 +121,8 @@ describe("rotateIntegrationCredential", () => {
 describe("POST /admin/integrations/:id/credentials/rotate", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    tx.insurerIntegration.findUnique.mockResolvedValue({ id: "int-1" });
+    tx.$queryRaw.mockResolvedValue([{ id: "int-1" }]);
+    tx.adminAuditEvent.create.mockResolvedValue({ id: "audit-1" });
     tx.integrationCredential.updateMany.mockResolvedValue({ count: 1 });
     tx.integrationCredential.create.mockImplementation(async ({ data }: any) => ({
       id: "cred-new", credentialType: data.credentialType, status: "active",
@@ -124,7 +138,22 @@ describe("POST /admin/integrations/:id/credentials/rotate", () => {
     expect(res.statusCode).toBe(201);
     expect(JSON.stringify(res.body)).not.toContain("sm://");
     expect(res.body).toMatchObject({ credentialType: "api_key", status: "active" });
-    expect(prisma.adminAuditEvent.create).toHaveBeenCalled();
+    // Audit is written inside the same transaction client.
+    expect(tx.adminAuditEvent.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: "integration.credential.rotate" }),
+    }));
+  });
+
+  it("an audit insertion failure fails the request instead of being swallowed", async () => {
+    tx.adminAuditEvent.create.mockRejectedValue(new Error("audit store unavailable"));
+    const res = await drive("POST", "/int-1/credentials/rotate", {
+      credentialReference: "sm://insurers/icici/api-key",
+      credentialType: "api_key",
+    }, { id: "int-1" });
+    // The mutation + audit share one transaction — the audit error
+    // propagates and the whole rotation rolls back (500, not 201).
+    expect(res.statusCode).toBe(500);
+    expect(res.body?.error).toBeTruthy();
   });
 
   it("rejects raw secrets — only references are accepted", async () => {

@@ -1,4 +1,5 @@
 import { Router, type IRouter } from "express";
+import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
 import {
   createIntegration,
@@ -9,7 +10,7 @@ import {
   rotateIntegrationCredential,
   supportedAdapterKeys,
 } from "../services/integrations/integrationManager";
-import { recordAdminAudit } from "../lib/adminAudit";
+import { recordAdminAudit, AdminAuditError } from "../lib/adminAudit";
 
 const router: IRouter = Router();
 
@@ -23,24 +24,30 @@ router.get("/adapters", asyncHandler(async (_req, res) => {
 
 router.post("/", asyncHandler(async (req, res) => {
   try {
-    const integration = await createIntegration({
-      insurerDirectoryId: typeof req.body?.insurerDirectoryId === "string" ? req.body.insurerDirectoryId : null,
-      insurerContactId: typeof req.body?.insurerContactId === "string" ? req.body.insurerContactId : null,
-      integrationType: String(req.body?.integrationType ?? ""),
-      adapterKey: String(req.body?.adapterKey ?? ""),
-      environment: typeof req.body?.environment === "string" ? req.body.environment : undefined,
-      capabilities: req.body?.capabilities && typeof req.body.capabilities === "object" ? req.body.capabilities : undefined,
-      configuration: req.body?.configuration && typeof req.body.configuration === "object" ? req.body.configuration : null,
-      credentialReference: typeof req.body?.credentialReference === "string" ? req.body.credentialReference : null,
-      credentialType: typeof req.body?.credentialType === "string" ? req.body.credentialType : undefined,
+    // The privileged mutation and its audit entry commit atomically — an
+    // audit failure rolls the integration creation back.
+    const integration = await prisma.$transaction(async (tx) => {
+      const created = await createIntegration({
+        insurerDirectoryId: typeof req.body?.insurerDirectoryId === "string" ? req.body.insurerDirectoryId : null,
+        insurerContactId: typeof req.body?.insurerContactId === "string" ? req.body.insurerContactId : null,
+        integrationType: String(req.body?.integrationType ?? ""),
+        adapterKey: String(req.body?.adapterKey ?? ""),
+        environment: typeof req.body?.environment === "string" ? req.body.environment : undefined,
+        capabilities: req.body?.capabilities && typeof req.body.capabilities === "object" ? req.body.capabilities : undefined,
+        configuration: req.body?.configuration && typeof req.body.configuration === "object" ? req.body.configuration : null,
+        credentialReference: typeof req.body?.credentialReference === "string" ? req.body.credentialReference : null,
+        credentialType: typeof req.body?.credentialType === "string" ? req.body.credentialType : undefined,
+      }, tx);
+      await recordAdminAudit({
+        actorId: req.userId ?? "unknown", action: "integration.create",
+        targetType: "InsurerIntegration", targetId: created.id,
+        detail: { adapterKey: created.adapterKey, integrationType: created.integrationType },
+      }, tx).catch((err) => { throw new AdminAuditError(err); });
+      return created;
     });
-    await recordAdminAudit({
-      actorId: req.userId ?? "unknown", action: "integration.create",
-      targetType: "InsurerIntegration", targetId: integration.id,
-      detail: { adapterKey: integration.adapterKey, integrationType: integration.integrationType },
-    }).catch(() => {});
     res.status(201).json(integration);
   } catch (err) {
+    if (err instanceof AdminAuditError) throw err;
     res.status(400).json({ error: (err as Error).message });
   }
 }, "Failed to create integration"));
@@ -74,27 +81,31 @@ router.patch("/:id", asyncHandler(async (req, res) => {
     return;
   }
   try {
-    const integration = await updateIntegrationConfiguration(String(req.params.id), {
-      insurerDirectoryId: req.body?.insurerDirectoryId === undefined ? undefined : (req.body.insurerDirectoryId === null ? null : String(req.body.insurerDirectoryId)),
-      integrationType: req.body?.integrationType === undefined ? undefined : String(req.body.integrationType),
-      adapterKey: req.body?.adapterKey === undefined ? undefined : String(req.body.adapterKey),
-      environment: req.body?.environment === undefined ? undefined : String(req.body.environment),
-      capabilities: req.body?.capabilities && typeof req.body.capabilities === "object" ? req.body.capabilities : undefined,
-      configuration: req.body?.configuration === undefined ? undefined : (req.body.configuration === null ? null : (typeof req.body.configuration === "object" ? req.body.configuration : undefined)),
+    const integration = await prisma.$transaction(async (tx) => {
+      const updated = await updateIntegrationConfiguration(String(req.params.id), {
+        insurerDirectoryId: req.body?.insurerDirectoryId === undefined ? undefined : (req.body.insurerDirectoryId === null ? null : String(req.body.insurerDirectoryId)),
+        integrationType: req.body?.integrationType === undefined ? undefined : String(req.body.integrationType),
+        adapterKey: req.body?.adapterKey === undefined ? undefined : String(req.body.adapterKey),
+        environment: req.body?.environment === undefined ? undefined : String(req.body.environment),
+        capabilities: req.body?.capabilities && typeof req.body.capabilities === "object" ? req.body.capabilities : undefined,
+        configuration: req.body?.configuration === undefined ? undefined : (req.body.configuration === null ? null : (typeof req.body.configuration === "object" ? req.body.configuration : undefined)),
+      }, tx);
+      await recordAdminAudit({
+        actorId: req.userId ?? "unknown", action: "integration.update",
+        targetType: "InsurerIntegration", targetId: updated.id,
+        detail: {
+          adapterKey: updated.adapterKey,
+          integrationType: updated.integrationType,
+          environment: updated.environment,
+        },
+      }, tx).catch((err) => { throw new AdminAuditError(err); });
+      return updated;
     });
-    await recordAdminAudit({
-      actorId: req.userId ?? "unknown", action: "integration.update",
-      targetType: "InsurerIntegration", targetId: integration.id,
-      detail: {
-        adapterKey: integration.adapterKey,
-        integrationType: integration.integrationType,
-        environment: integration.environment,
-      },
-    }).catch(() => {});
     // InsurerIntegration carries no secret material — credentials live in the
     // separate IntegrationCredential model and are never returned here.
     res.json(integration);
   } catch (err) {
+    if (err instanceof AdminAuditError) throw err;
     const msg = (err as Error).message;
     res.status(msg === "Integration not found" || msg === "insurerDirectoryId not found" ? 404 : 400).json({ error: msg });
   }
@@ -119,18 +130,24 @@ router.post("/:id/credentials/rotate", asyncHandler(async (req, res) => {
     return;
   }
   try {
-    const credential = await rotateIntegrationCredential(String(req.params.id), {
-      credentialReference: credentialReference.trim(),
-      credentialType: String(req.body?.credentialType ?? ""),
-      expiresAt: req.body?.expiresAt ? new Date(req.body.expiresAt) : null,
+    // Rotation and its audit entry share one transaction; the service locks
+    // the parent integration row so concurrent rotations cannot interleave.
+    const credential = await prisma.$transaction(async (tx) => {
+      const rotated = await rotateIntegrationCredential(String(req.params.id), {
+        credentialReference: credentialReference.trim(),
+        credentialType: String(req.body?.credentialType ?? ""),
+        expiresAt: req.body?.expiresAt ? new Date(req.body.expiresAt) : null,
+      }, tx);
+      await recordAdminAudit({
+        actorId: req.userId ?? "unknown", action: "integration.credential.rotate",
+        targetType: "InsurerIntegration", targetId: String(req.params.id),
+        detail: { credentialType: rotated.credentialType, credentialId: rotated.id },
+      }, tx).catch((err) => { throw new AdminAuditError(err); });
+      return rotated;
     });
-    await recordAdminAudit({
-      actorId: req.userId ?? "unknown", action: "integration.credential.rotate",
-      targetType: "InsurerIntegration", targetId: String(req.params.id),
-      detail: { credentialType: credential.credentialType, credentialId: credential.id },
-    }).catch(() => {});
     res.status(201).json(credential);
   } catch (err) {
+    if (err instanceof AdminAuditError) throw err;
     const msg = (err as Error).message;
     res.status(msg === "Integration not found" ? 404 : 400).json({ error: msg });
   }
@@ -138,14 +155,18 @@ router.post("/:id/credentials/rotate", asyncHandler(async (req, res) => {
 
 router.patch("/:id/status", asyncHandler(async (req, res) => {
   try {
-    const integration = await updateIntegrationStatus(String(req.params.id), String(req.body?.status ?? ""));
-    await recordAdminAudit({
-      actorId: req.userId ?? "unknown", action: "integration.status",
-      targetType: "InsurerIntegration", targetId: integration.id,
-      detail: { status: integration.status },
-    }).catch(() => {});
+    const integration = await prisma.$transaction(async (tx) => {
+      const updated = await updateIntegrationStatus(String(req.params.id), String(req.body?.status ?? ""), tx);
+      await recordAdminAudit({
+        actorId: req.userId ?? "unknown", action: "integration.status",
+        targetType: "InsurerIntegration", targetId: updated.id,
+        detail: { status: updated.status },
+      }, tx).catch((err) => { throw new AdminAuditError(err); });
+      return updated;
+    });
     res.json(integration);
   } catch (err) {
+    if (err instanceof AdminAuditError) throw err;
     res.status(400).json({ error: (err as Error).message });
   }
 }, "Failed to update integration status"));

@@ -6,6 +6,8 @@ import { validateCredentialReference } from "./security/integrationCredentials";
 
 /** CRUD + capability resolution for insurer integrations. */
 
+type DbClient = Prisma.TransactionClient | typeof prisma;
+
 export interface IntegrationInput {
   insurerDirectoryId?: string | null;
   insurerContactId?: string | null;
@@ -49,7 +51,8 @@ function sanitizeCapabilities(input: Record<string, unknown>): Record<string, bo
   return caps;
 }
 
-export async function createIntegration(input: IntegrationInput) {
+export async function createIntegration(input: IntegrationInput, db: DbClient = prisma) {
+  const client = db as typeof prisma;
   if (!TYPES.includes(input.integrationType)) {
     throw new Error(`integrationType must be one of ${TYPES.join(", ")}`);
   }
@@ -60,7 +63,7 @@ export async function createIntegration(input: IntegrationInput) {
     throw new Error(`environment must be one of ${ENVIRONMENTS.join(", ")}`);
   }
   if (input.insurerDirectoryId) {
-    const dir = await prisma.insurerDirectory.findUnique({
+    const dir = await client.insurerDirectory.findUnique({
       where: { id: input.insurerDirectoryId },
       select: { id: true },
     });
@@ -80,7 +83,7 @@ export async function createIntegration(input: IntegrationInput) {
   };
   const configuration = sanitizeConfiguration(input.configuration);
 
-  return prisma.insurerIntegration.create({
+  return client.insurerIntegration.create({
     data: {
       insurerDirectoryId: input.insurerDirectoryId ?? null,
       insurerContactId: input.insurerContactId ?? null,
@@ -125,11 +128,11 @@ export async function getIntegration(id: string) {
   });
 }
 
-export async function updateIntegrationStatus(id: string, status: string) {
+export async function updateIntegrationStatus(id: string, status: string, db: DbClient = prisma) {
   if (!["configured", "sandbox", "active", "disabled", "error"].includes(status)) {
     throw new Error("invalid status");
   }
-  return prisma.insurerIntegration.update({ where: { id }, data: { status } });
+  return (db as typeof prisma).insurerIntegration.update({ where: { id }, data: { status } });
 }
 
 function assertNoSecretKeys(value: unknown, path: string) {
@@ -174,8 +177,10 @@ export async function updateIntegrationConfiguration(
     capabilities?: Record<string, unknown> | null;
     configuration?: Record<string, unknown> | null;
   },
+  db: DbClient = prisma,
 ) {
-  const existing = await prisma.insurerIntegration.findUnique({ where: { id } });
+  const client = db as typeof prisma;
+  const existing = await client.insurerIntegration.findUnique({ where: { id } });
   if (!existing) throw new Error("Integration not found");
 
   const data: Prisma.InsurerIntegrationUpdateInput = {};
@@ -184,7 +189,7 @@ export async function updateIntegrationConfiguration(
     if (input.insurerDirectoryId === null) {
       data.insurerDirectory = { disconnect: true };
     } else {
-      const dir = await prisma.insurerDirectory.findUnique({
+      const dir = await client.insurerDirectory.findUnique({
         where: { id: input.insurerDirectoryId },
         select: { id: true },
       });
@@ -224,7 +229,7 @@ export async function updateIntegrationConfiguration(
   }
 
   if (Object.keys(data).length === 0) return existing;
-  return prisma.insurerIntegration.update({ where: { id }, data });
+  return client.insurerIntegration.update({ where: { id }, data });
 }
 
 /**
@@ -299,6 +304,7 @@ export async function rotateIntegrationCredential(
     credentialType: string;
     expiresAt?: Date | null;
   },
+  db?: Prisma.TransactionClient,
 ) {
   const referenceError = validateCredentialReference(input.credentialReference);
   if (referenceError) {
@@ -308,12 +314,14 @@ export async function rotateIntegrationCredential(
     throw new Error(`credentialType must be one of ${CREDENTIAL_TYPES.join(", ")}`);
   }
 
-  return prisma.$transaction(async (tx) => {
-    const integration = await tx.insurerIntegration.findUnique({
-      where: { id: integrationId },
-      select: { id: true },
-    });
-    if (!integration) {
+  const run = async (tx: Prisma.TransactionClient) => {
+    // Lock the parent integration row BEFORE revoking the previous
+    // credential — concurrent rotations serialize here so an integration
+    // can never end up with zero or two active credentials.
+    const locked = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "InsurerIntegration" WHERE "id" = ${integrationId} FOR UPDATE
+    `;
+    if (locked.length === 0) {
       throw new Error("Integration not found");
     }
 
@@ -339,5 +347,10 @@ export async function rotateIntegrationCredential(
         lastRotatedAt: true,
       },
     });
-  });
+  };
+
+  // Callers inside an existing transaction (e.g. route + audit) pass `db`;
+  // standalone callers get the same atomicity via their own transaction.
+  if (db) return run(db);
+  return prisma.$transaction(run);
 }

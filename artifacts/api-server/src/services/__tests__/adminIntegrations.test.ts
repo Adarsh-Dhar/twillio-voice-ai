@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
-const { prisma } = vi.hoisted(() => ({
-  prisma: {
+const { prisma } = vi.hoisted(() => {
+  const prisma: any = {
+    $transaction: vi.fn((fn: any) => fn(prisma)),
     insurerIntegration: {
       findMany: vi.fn(),
       findUnique: vi.fn(),
@@ -10,8 +11,9 @@ const { prisma } = vi.hoisted(() => ({
     },
     insurerDirectory: { findUnique: vi.fn() },
     adminAuditEvent: { create: vi.fn() },
-  },
-}));
+  };
+  return { prisma };
+});
 
 vi.mock("@workspace/db-prisma", () => ({
   prisma,

@@ -137,4 +137,64 @@ describe("readiness document verification", () => {
     }));
     expect(res.status).toBe("passed");
   });
+
+  it("a verified diagnosis fact from a progress note does NOT prove a discharge summary", () => {
+    const res = evaluateRequirement(dischargeReq, snap({
+      files: [completedFile],
+      facts: [{
+        factKey: "primary_diagnosis", normalizedValue: "Appendicitis",
+        verificationStatus: "verified", currency: null,
+        fileId: "f1", sourcePage: 1, sourceQuote: "Diagnosis: acute appendicitis",
+      }],
+    }));
+    expect(res.status).toBe("needs_review");
+  });
+
+  it("a verified admission-date fact does NOT prove a discharge summary", () => {
+    const res = evaluateRequirement(dischargeReq, snap({
+      files: [completedFile],
+      facts: [{
+        factKey: "admission_date", normalizedValue: "2026-01-10",
+        verificationStatus: "verified", currency: null,
+        fileId: "f1", sourcePage: 1, sourceQuote: "Admitted on 10 Jan 2026",
+      }],
+    }));
+    expect(res.status).toBe("needs_review");
+  });
+
+  it("a verified discharge fact without a linked file stays needs_review", () => {
+    const res = evaluateRequirement(dischargeReq, snap({
+      files: [completedFile],
+      facts: [{
+        factKey: "discharge_summary", normalizedValue: null,
+        verificationStatus: "verified", currency: null,
+        fileId: "missing-file", sourcePage: 1, sourceQuote: "Discharged in stable condition",
+      }],
+    }));
+    expect(res.status).toBe("needs_review");
+  });
+
+  it("a verified discharge fact on an incompletely processed file stays needs_review", () => {
+    const res = evaluateRequirement(dischargeReq, snap({
+      files: [{ ...completedFile, processingStatus: "partial" }],
+      facts: [{
+        factKey: "discharge_date", normalizedValue: "2026-01-12",
+        verificationStatus: "verified", currency: null,
+        fileId: "f1", sourcePage: 2, sourceQuote: "Discharged on 12 Jan 2026",
+      }],
+    }));
+    expect(res.status).toBe("needs_review");
+  });
+
+  it("a correctly verified discharge summary fact passes", () => {
+    const res = evaluateRequirement(dischargeReq, snap({
+      files: [completedFile],
+      facts: [{
+        factKey: "discharge_summary", normalizedValue: null,
+        verificationStatus: "verified", currency: null,
+        fileId: "f1", sourcePage: 1, sourceQuote: "Discharge summary: stable condition",
+      }],
+    }));
+    expect(res.status).toBe("passed");
+  });
 });

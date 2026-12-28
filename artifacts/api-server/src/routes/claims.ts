@@ -195,34 +195,51 @@ router.patch("/:claimId", asyncHandler(async (req, res) => {
 const INSURER_ROLES = new Set(["insurer", "tpa"]);
 const CLINICAL_ROLES = new Set(["hospital", "doctor"]);
 
-/** Verified discharge/summary evidence on the claim (requirement or fact). */
-async function hasVerifiedDischargeEvidence(
+/**
+ * Verified discharge/summary evidence on the claim. A weakly linked
+ * "verified" record is NOT enough — the evidence must point at a source
+ * file whose processing actually completed, and facts must carry a source
+ * page and quotation, matching the readiness evaluator's standard.
+ */
+export async function hasVerifiedDischargeEvidence(
   tx: Prisma.TransactionClient,
   claimId: string,
 ): Promise<boolean> {
-  const reqCount = await tx.claimEvidenceRequirement.count({
+  const req = await tx.claimEvidenceRequirement.findFirst({
     where: {
       claimId,
       status: "verified",
+      sourceFileId: { not: null },
+      sourceFile: { processingStatus: "completed" },
       OR: [
         { code: { contains: "discharge", mode: "insensitive" } },
         { title: { contains: "discharge", mode: "insensitive" } },
+        { code: { contains: "summary", mode: "insensitive" } },
+        { title: { contains: "summary", mode: "insensitive" } },
         { code: { contains: "medical_record", mode: "insensitive" } },
+        { title: { contains: "medical_record", mode: "insensitive" } },
       ],
     },
+    select: { id: true },
   });
-  if (reqCount > 0) return true;
-  const factCount = await tx.extractedFact.count({
+  if (req) return true;
+  const facts = await tx.extractedFact.findMany({
     where: {
       claimId,
       verificationStatus: "verified",
+      file: { processingStatus: "completed" },
       OR: [
         { factKey: { contains: "discharge", mode: "insensitive" } },
+        { factKey: { contains: "summary", mode: "insensitive" } },
         { factKey: { contains: "medical_record", mode: "insensitive" } },
       ],
     },
+    select: { sourcePage: true, sourceQuote: true },
+    take: 20,
   });
-  return factCount > 0;
+  return facts.some(
+    (f) => f.sourcePage != null && f.sourcePage > 0 && !!f.sourceQuote?.trim(),
+  );
 }
 
 /**

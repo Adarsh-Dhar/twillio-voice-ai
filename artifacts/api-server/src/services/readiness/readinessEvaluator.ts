@@ -205,7 +205,9 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
       );
       const verifiedFact = facts.some(
         (fact) =>
-          /discharge|summary|diagnosis|admission|medical_record/i.test(fact.factKey) &&
+          // Discharge-summary facts only — a verified diagnosis or admission
+          // date from a progress note is not proof a discharge summary exists.
+          /discharge|summary|medical_record/i.test(fact.factKey) &&
           fact.verificationStatus === "verified" &&
           !!fact.sourceQuote &&
           fact.sourcePage != null &&

@@ -2,8 +2,9 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const { prisma, tx, getIntegrationForClaim, createAdapter, enqueueWorkflowEvent, recordClaimEvent } = vi.hoisted(() => {
   const tx = {
+    $executeRaw: vi.fn(async () => 1),
     externalClaimReference: { findUnique: vi.fn(), upsert: vi.fn() },
-    integrationEvent: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+    integrationEvent: { findUnique: vi.fn(), create: vi.fn(), createMany: vi.fn(), update: vi.fn() },
     claimEvent: { create: vi.fn() },
   };
   return {
@@ -47,28 +48,39 @@ function statusResult(rawStatus: string, extra: Record<string, unknown> = {}) {
 }
 
 describe("integration event recording", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    tx.integrationEvent.createMany.mockResolvedValue({ count: 1 });
+  });
 
-  it("is idempotent on (integrationId, externalEventId)", async () => {
+  it("is idempotent on (integrationId, externalEventId) via conflict-safe insert", async () => {
+    // A concurrent sync already committed the same external event — the
+    // insert is skipped (count 0) and the existing row is returned.
+    tx.integrationEvent.createMany.mockResolvedValue({ count: 0 });
     tx.integrationEvent.findUnique.mockResolvedValue({ id: "ev-existing" });
     const res = await recordIntegrationEvent(tx as any, {
       integrationId: "int-1", claimId: "c1", eventType: "webhook",
       externalEventId: "evt-1", payload: { a: 1 },
     });
     expect(res.duplicate).toBe(true);
-    expect(tx.integrationEvent.create).not.toHaveBeenCalled();
+    expect(res.event.id).toBe("ev-existing");
+    expect(tx.integrationEvent.createMany).toHaveBeenCalledWith(expect.objectContaining({
+      skipDuplicates: true,
+    }));
   });
 
   it("creates a new event when no duplicate exists", async () => {
-    tx.integrationEvent.findUnique.mockResolvedValue(null);
-    tx.integrationEvent.create.mockImplementation(async ({ data }: any) => ({ id: "ev-1", ...data }));
+    tx.integrationEvent.findUnique.mockResolvedValue({ id: "ev-1", externalEventId: "evt-2" });
     const res = await recordIntegrationEvent(tx as any, {
       integrationId: "int-1", claimId: "c1", eventType: "status_sync",
       externalEventId: "evt-2", payload: { status: "approved" },
     });
     expect(res.duplicate).toBe(false);
-    expect(tx.integrationEvent.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ integrationId: "int-1", externalEventId: "evt-2", processingStatus: "received" }),
+    expect(tx.integrationEvent.createMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: [expect.objectContaining({
+        integrationId: "int-1", externalEventId: "evt-2", processingStatus: "received",
+      })],
+      skipDuplicates: true,
     }));
   });
 });
@@ -80,8 +92,8 @@ describe("claim status synchronization", () => {
     prisma.externalClaimReference.findFirst.mockResolvedValue(null);
     tx.externalClaimReference.findUnique.mockResolvedValue(null);
     tx.externalClaimReference.upsert.mockResolvedValue({});
-    tx.integrationEvent.findUnique.mockResolvedValue(null);
-    tx.integrationEvent.create.mockImplementation(async ({ data }: any) => ({ id: "ev-1", ...data }));
+    tx.integrationEvent.findUnique.mockResolvedValue({ id: "ev-1", externalEventId: "poll-x" });
+    tx.integrationEvent.createMany.mockResolvedValue({ count: 1 });
     tx.integrationEvent.update.mockResolvedValue({});
   });
 
@@ -173,7 +185,7 @@ describe("claim status synchronization", () => {
     createAdapter.mockReturnValue(adapterReturning(statusResult("under_review")));
     const res = await syncClaimStatus({ claimId: "c1", integrationId: "int-1" });
     expect(res.ok).toBe(true);
-    const created = tx.integrationEvent.create.mock.calls[0]?.[0]?.data?.externalEventId;
+    const created = tx.integrationEvent.createMany.mock.calls[0]?.[0]?.data?.[0]?.externalEventId;
     expect(typeof created).toBe("string");
     expect(created).toMatch(/^poll-[a-f0-9]{64}$/);
     // The integration event is marked processed inside the same transaction.
@@ -192,5 +204,77 @@ describe("claim status synchronization", () => {
     expect(prisma.integrationEvent.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ eventType: "status_sync_error" }),
     }));
+  });
+
+  it("repeated transitions back to a prior status get distinct event ids and outbox keys", async () => {
+    const eventIds = () =>
+      tx.integrationEvent.createMany.mock.calls.map((c) => c[0].data[0].externalEventId);
+    const decisionKeys = () =>
+      enqueueWorkflowEvent.mock.calls
+        .filter((c) => c[1].type === "insurer.decision")
+        .map((c) => c[1].idempotencyKey);
+
+    // approved (no previous reference)
+    createAdapter.mockReturnValue(adapterReturning(statusResult("approved")));
+    await syncClaimStatus({ claimId: "c1", integrationId: "int-1" });
+    const approvedId = eventIds().at(-1);
+    const approvedKey = decisionKeys().at(-1);
+
+    // approved → rejected
+    createAdapter.mockReturnValue(adapterReturning(statusResult("rejected")));
+    tx.externalClaimReference.findUnique.mockResolvedValue({
+      externalStatus: "approved", lastSynchronizedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await syncClaimStatus({ claimId: "c1", integrationId: "int-1" });
+
+    // rejected → approved again: identical poll payload to the first sync,
+    // but a NEW transition — it must not dedupe against the first event.
+    createAdapter.mockReturnValue(adapterReturning(statusResult("approved")));
+    tx.externalClaimReference.findUnique.mockResolvedValue({
+      externalStatus: "rejected", lastSynchronizedAt: new Date("2026-01-02T00:00:00Z"),
+    });
+    const res = await syncClaimStatus({ claimId: "c1", integrationId: "int-1" });
+    expect(res.ok).toBe(true);
+
+    const secondApprovedId = eventIds().at(-1);
+    const secondApprovedKey = decisionKeys().at(-1);
+    expect(secondApprovedId).toMatch(/^poll-[a-f0-9]{64}$/);
+    expect(secondApprovedId).not.toBe(approvedId);
+    expect(secondApprovedKey).not.toBe(approvedKey);
+    // Both transitions enqueued their own insurer.decision events.
+    expect(decisionKeys()).toHaveLength(3);
+  });
+
+  it("identical consecutive polls reuse the same event id and enqueue nothing", async () => {
+    tx.externalClaimReference.findUnique.mockResolvedValue({
+      externalStatus: "under_review", lastSynchronizedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    createAdapter.mockReturnValue(adapterReturning(statusResult("under_review")));
+
+    const first = await syncClaimStatus({ claimId: "c1", integrationId: "int-1" });
+    expect(first.ok).toBe(true);
+    const firstId = tx.integrationEvent.createMany.mock.calls.at(-1)?.[0]?.data?.[0]?.externalEventId;
+    tx.integrationEvent.update.mockClear();
+
+    // Second identical poll: the recorded event already exists (count 0),
+    // the same stable id is produced, and no workflow event is emitted.
+    tx.integrationEvent.createMany.mockResolvedValue({ count: 0 });
+    const second = await syncClaimStatus({ claimId: "c1", integrationId: "int-1" });
+    expect(second.ok).toBe(true);
+    const secondId = tx.integrationEvent.createMany.mock.calls.at(-1)?.[0]?.data?.[0]?.externalEventId;
+    expect(secondId).toBe(firstId);
+    expect(enqueueWorkflowEvent).not.toHaveBeenCalled();
+    // A duplicate IntegrationEvent is not re-marked processed.
+    expect(tx.integrationEvent.update).not.toHaveBeenCalled();
+  });
+
+  it("a partner-provided event id is preserved and used in the outbox key", async () => {
+    createAdapter.mockReturnValue(adapterReturning(statusResult("approved", { externalEventId: "partner-evt-9" })));
+    const res = await syncClaimStatus({ claimId: "c1", integrationId: "int-1" });
+    expect(res.ok).toBe(true);
+    const eventId = tx.integrationEvent.createMany.mock.calls.at(-1)?.[0]?.data?.[0]?.externalEventId;
+    expect(eventId).toBe("evt-partner-evt-9");
+    const key = enqueueWorkflowEvent.mock.calls.find((c) => c[1].type === "insurer.decision")?.[1]?.idempotencyKey;
+    expect(key).toContain("evt-partner-evt-9");
   });
 });

@@ -7,8 +7,8 @@ const { prisma, tx, stubRouter } = vi.hoisted(() => {
     claimEvent: { update: vi.fn(), create: vi.fn() },
     claimAction: { create: vi.fn(), upsert: vi.fn() },
     call: { findUnique: vi.fn() },
-    claimEvidenceRequirement: { count: vi.fn() },
-    extractedFact: { count: vi.fn() },
+    claimEvidenceRequirement: { findFirst: vi.fn() },
+    extractedFact: { findMany: vi.fn() },
     workflowEventOutbox: { create: vi.fn(), findUnique: vi.fn() },
   };
   return {
@@ -98,8 +98,6 @@ async function confirm(body: any, eventData: any, partyRole = "insurer", claimTy
   tx.call.findUnique.mockResolvedValue(insurerCall(partyRole));
   tx.claim.update.mockResolvedValue({});
   tx.claimEvent.update.mockResolvedValue({});
-  tx.claimEvidenceRequirement.count.mockResolvedValue(0);
-  tx.extractedFact.count.mockResolvedValue(0);
   tx.workflowEventOutbox.create.mockResolvedValue({ id: "o1" });
 
   const req = { method: "POST", url: "/c1/events/ev1/confirm", body, params: {}, query: {}, userId: "u1", headers: {} } as any;
@@ -115,7 +113,11 @@ const emittedTypes = () =>
   tx.workflowEventOutbox.create.mock.calls.map((c) => c[0].data.eventType);
 
 describe("call confirmation → workflow events", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    tx.claimEvidenceRequirement.findFirst.mockResolvedValue(null);
+    tx.extractedFact.findMany.mockResolvedValue([]);
+  });
 
   it("confirmed insurer approval enqueues insurer.decision with a deterministic key", async () => {
     const res = await confirm({ status: "approved" }, { status: "approved", source: "phone" });
@@ -195,7 +197,34 @@ describe("call confirmation → workflow events", () => {
     await confirm({ confirmTreatmentCompleted: true }, eventData, "hospital");
     expect(emittedTypes()).toContain("treatment.completed");
     // Insurer call + verified discharge evidence → event emitted.
-    tx.claimEvidenceRequirement.count.mockResolvedValue(1);
+    tx.claimEvidenceRequirement.findFirst.mockResolvedValue({ id: "req-1" });
+    await confirm({ confirmTreatmentCompleted: true }, eventData, "insurer");
+    expect(emittedTypes()).toContain("treatment.completed");
+  });
+
+  it("treatment.completed is NOT emitted for weakly-linked discharge evidence", async () => {
+    const eventData = {
+      cashlessMilestones: { treatmentCompleted: { value: true, sourceQuote: "discharged" } },
+    };
+    // Verified requirement whose source file is missing/incomplete → the
+    // query returns nothing (Prisma filters on processingStatus) → no event.
+    tx.claimEvidenceRequirement.findFirst.mockResolvedValue(null);
+    tx.extractedFact.findMany.mockResolvedValue([]);
+    await confirm({ confirmTreatmentCompleted: true }, eventData, "insurer");
+    expect(emittedTypes()).not.toContain("treatment.completed");
+
+    // Verified facts without a usable source page/quotation don't count.
+    tx.extractedFact.findMany.mockResolvedValue([
+      { sourcePage: null, sourceQuote: "discharged" },
+      { sourcePage: 1, sourceQuote: "   " },
+    ]);
+    await confirm({ confirmTreatmentCompleted: true }, eventData, "insurer");
+    expect(emittedTypes()).not.toContain("treatment.completed");
+
+    // A fact with a real page + quotation on a completed file does count.
+    tx.extractedFact.findMany.mockResolvedValue([
+      { sourcePage: 2, sourceQuote: "Discharged in stable condition" },
+    ]);
     await confirm({ confirmTreatmentCompleted: true }, eventData, "insurer");
     expect(emittedTypes()).toContain("treatment.completed");
   });

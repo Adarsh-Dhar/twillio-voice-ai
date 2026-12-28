@@ -24,6 +24,17 @@ export interface WorkflowEvent {
   data?: Record<string, unknown>;
 }
 
+/**
+ * Explicit processing outcome so the worker can distinguish an event that
+ * advanced the workflow from one that was ignored (did not match the active
+ * step) or deferred (matched but blocked — worth retrying later).
+ */
+export type WorkflowEventResult = {
+  outcome: "applied" | "deferred" | "ignored";
+  reason?: string;
+  instance: InstanceWithSteps | null;
+} | null;
+
 type InstanceWithSteps = Prisma.WorkflowInstanceGetPayload<{ include: { steps: true } }>;
 
 type Tx = Prisma.TransactionClient;
@@ -92,11 +103,12 @@ async function ensureWorkflowInstanceTx(tx: Tx, claimId: string) {
       });
     }
   }
+  // Essential transactional write — a failure rolls back instance creation.
   await recordClaimEvent({
     claimId, type: "system",
     summary: `Workflow started: ${definition.name}`,
     data: { source: "workflow_engine", definitionId: definition.id },
-  }, tx).catch(() => {});
+  }, tx);
   return tx.workflowInstance.findUnique({
     where: { id: instance.id },
     include: { steps: true },
@@ -224,18 +236,19 @@ async function completeActiveStep(
     });
   }
 
+  // Essential transactional write — a failure rolls back the step change.
   await recordClaimEvent({
     claimId,
     type: "system",
     summary: `Workflow: ${activeStep.stepCode} → ${next?.stepCode ?? "completed"} (${event.type})`,
     data: { source: "workflow_engine", event: event.type, step: activeStep.stepCode },
-  }, tx).catch(() => {});
+  }, tx);
 
   await maybeTransitionClaimStatus(tx, claimId, activeStep.stepCode, event);
   return true;
 }
 
-export async function processWorkflowEvent(event: WorkflowEvent) {
+export async function processWorkflowEvent(event: WorkflowEvent): Promise<WorkflowEventResult> {
   return prisma.$transaction(async (tx) => {
     // Serialize all workflow mutations for this claim.
     const lockedClaims = await tx.$queryRaw<{ id: string }[]>`
@@ -250,7 +263,9 @@ export async function processWorkflowEvent(event: WorkflowEvent) {
     if (!instance) {
       instance = (await ensureWorkflowInstanceTx(tx, event.claimId)) as InstanceWithSteps | null;
     }
-    if (!instance || instance.status !== "active") return instance ?? null;
+    if (!instance || instance.status !== "active") {
+      return { outcome: "ignored", reason: "no active workflow instance", instance: instance ?? null };
+    }
 
     const defSteps = await definitionSteps(tx, instance);
     const defByCode = new Map(defSteps.map((s) => [s.stepCode, s]));
@@ -258,7 +273,7 @@ export async function processWorkflowEvent(event: WorkflowEvent) {
       (a, b) => (defByCode.get(a.stepCode)?.sequence ?? 999) - (defByCode.get(b.stepCode)?.sequence ?? 999),
     );
     let activeStep = ordered.find((s) => s.status === "active");
-    if (!activeStep) return instance;
+    if (!activeStep) return { outcome: "ignored", reason: "no active workflow step", instance };
 
     // An unsuccessful readiness assessment must not advance the workflow —
     // the readiness step stays active until a later assessment returns ready.
@@ -266,7 +281,7 @@ export async function processWorkflowEvent(event: WorkflowEvent) {
       event.type === "readiness.completed" &&
       event.data?.readinessStatus !== "ready"
     ) {
-      return instance;
+      return { outcome: "deferred", reason: "readiness assessment is not ready", instance };
     }
 
     // Defensive guard: only an explicitly approved pre-authorization may
@@ -276,7 +291,7 @@ export async function processWorkflowEvent(event: WorkflowEvent) {
       event.type === "preauth.received" &&
       event.data?.status !== "approved"
     ) {
-      return instance;
+      return { outcome: "deferred", reason: "pre-authorization is not approved", instance };
     }
 
     const now = new Date();
@@ -296,43 +311,131 @@ export async function processWorkflowEvent(event: WorkflowEvent) {
     // An explicit user close terminates the workflow from any active stage.
     const terminalClose = event.type === "claim.closed";
 
-    if (!decisionBeforeAcknowledgement && !terminalClose) {
+    // A policyholder can dispute a partial settlement while the settlement
+    // step is still active. The dispute must reference a real dispute on a
+    // claim in a decision/settlement state — disputes are never allowed to
+    // hijack arbitrary workflow stages.
+    const disputeFromSettlement =
+      activeStep.stepCode === "settlement" && event.type === "claim.dispute_opened";
+
+    let settlementDisputeValid = false;
+    if (disputeFromSettlement) {
+      const disputeId = typeof event.data?.disputeId === "string" ? event.data.disputeId : null;
+      const claimRow = await tx.claim.findUnique({
+        where: { id: event.claimId },
+        select: { status: true },
+      });
+      const disputable =
+        claimRow !== null &&
+        ["approved", "partially_approved", "rejected", "dispute"].includes(claimRow.status);
+      settlementDisputeValid =
+        disputable &&
+        disputeId !== null &&
+        (await tx.claimDispute.findFirst({
+          where: { id: disputeId, claimId: event.claimId },
+          select: { id: true },
+        })) !== null;
+      if (!settlementDisputeValid) {
+        return {
+          outcome: "ignored",
+          reason: "claim.dispute_opened does not apply to the active settlement step",
+          instance,
+        };
+      }
+    }
+
+    if (!decisionBeforeAcknowledgement && !terminalClose && !disputeFromSettlement) {
       const defStep = defByCode.get(activeStep.stepCode);
       const triggerMatch = defStep?.triggerType === event.type;
       const hasTrigger = typeof defStep?.triggerType === "string" && defStep.triggerType.length > 0;
-      if (hasTrigger && !triggerMatch) return instance;
+      if (hasTrigger && !triggerMatch) {
+        return {
+          outcome: "ignored",
+          reason: `event ${event.type} does not match active step ${activeStep.stepCode}`,
+          instance,
+        };
+      }
 
       const conditions = await evaluateStepConditions(defStep?.completionConditions ?? null, event.claimId, tx);
-      if (!conditions.satisfied) return instance;
+      if (!conditions.satisfied) {
+        return { outcome: "deferred", reason: "step completion conditions not satisfied", instance };
+      }
 
-      if (!(await completeActiveStep(ctx, activeStep))) return instance;
-      return reload();
+      if (!(await completeActiveStep(ctx, activeStep))) {
+        return { outcome: "ignored", reason: "active step is no longer active", instance };
+      }
+      return { outcome: "applied", instance: await reload() };
     }
 
     if (decisionBeforeAcknowledgement) {
       // 1. Complete the acknowledgement step (its SLA closes with it) and
       //    activate the next pending step — insurer_decision.
-      if (!(await completeActiveStep(ctx, activeStep))) return instance;
+      if (!(await completeActiveStep(ctx, activeStep))) {
+        return { outcome: "ignored", reason: "active step is no longer active", instance };
+      }
       activeStep = ordered.find((s) => s.status === "active");
-      if (!activeStep) return reload();
+      if (!activeStep) return { outcome: "applied", instance: await reload() };
 
       // 2. Dispatch the same event against the newly activated step. If the
       //    activated step does not accept insurer.decision (custom
       //    definition), leave it for its own trigger event.
       const decisionDef = defByCode.get(activeStep.stepCode);
-      if (decisionDef?.triggerType !== event.type) return reload();
+      if (decisionDef?.triggerType !== event.type) return { outcome: "applied", instance: await reload() };
       const conditions = await evaluateStepConditions(
         decisionDef.completionConditions ?? null, event.claimId, tx,
       );
-      if (!conditions.satisfied) return reload();
-      if (!(await completeActiveStep(ctx, activeStep))) return instance;
-      return reload();
+      if (!conditions.satisfied) {
+        return { outcome: "deferred", reason: "step completion conditions not satisfied", instance: await reload() };
+      }
+      if (!(await completeActiveStep(ctx, activeStep))) {
+        return { outcome: "ignored", reason: "active step is no longer active", instance };
+      }
+      return { outcome: "applied", instance: await reload() };
+    }
+
+    if (disputeFromSettlement) {
+      // 1. Revive the dispute step the insurer-decision branch skipped, so
+      //    it becomes the settlement step's successor. History is preserved —
+      //    the same step row transitions skipped → pending → active.
+      const disputeStep = ordered.find((s) => s.stepCode === "dispute" && s.status === "skipped");
+      if (disputeStep) {
+        await tx.workflowInstanceStep.update({
+          where: { id: disputeStep.id },
+          data: { status: "pending" },
+        });
+        disputeStep.status = "pending";
+      }
+
+      // 2. Complete the settlement review step — its successor is now the
+      //    dispute step, whose SLA starts with activation.
+      if (!(await completeActiveStep(ctx, activeStep))) {
+        return { outcome: "ignored", reason: "settlement step is no longer active", instance };
+      }
+      activeStep = ordered.find((s) => s.status === "active");
+      if (!activeStep) return { outcome: "applied", instance: await reload() };
+
+      // 3. Dispatch the same event against the dispute step — claim
+      //    .dispute_opened is its trigger, so the dispute completes and the
+      //    workflow continues to resolution, exactly like the rejected-claim
+      //    journey.
+      const disputeDef = defByCode.get(activeStep.stepCode);
+      if (disputeDef?.triggerType === event.type) {
+        const conditions = await evaluateStepConditions(
+          disputeDef.completionConditions ?? null, event.claimId, tx,
+        );
+        if (conditions.satisfied) {
+          await completeActiveStep(ctx, activeStep);
+        }
+      }
+      return { outcome: "applied", instance: await reload() };
     }
 
     // terminalClose: claim.closed bypasses trigger/condition checks and
     // completes the active step while abandoning all pending steps.
-    if (!(await completeActiveStep(ctx, activeStep))) return instance;
-    return reload();
+    if (!(await completeActiveStep(ctx, activeStep))) {
+      return { outcome: "ignored", reason: "active step is no longer active", instance };
+    }
+    return { outcome: "applied", instance: await reload() };
   });
 }
 
@@ -397,9 +500,10 @@ async function maybeTransitionClaimStatus(tx: Tx, claimId: string, stepCode: str
   const result = canTransition(claim.status, target, event.source ?? "system");
   if (!result.allowed) return;
   await tx.claim.update({ where: { id: claimId }, data: { status: target } });
+  // Essential transactional write — a failure rolls back the status change.
   await recordClaimEvent({
     claimId, type: "status_change",
     summary: `Status: ${claim.status} → ${target}`,
     data: { source: "workflow_engine", stepCode, event: event.type, transition: description },
-  }, tx).catch(() => {});
+  }, tx);
 }
