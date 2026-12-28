@@ -37,7 +37,7 @@ function drive(method: string, url: string, body: any = {}, userId = "admin-1") 
   const req = { method, url, body, params: {}, query: {}, userId, headers: {} } as any;
   const res = mockRes();
   return new Promise<any>((resolve) => {
-    integrationsRouter.handle(req, res, () => resolve(res));
+    (integrationsRouter as any).handle(req, res, () => resolve(res));
     setImmediate(() => setImmediate(() => resolve(res)));
   });
 }

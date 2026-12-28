@@ -27,11 +27,25 @@ const num = (v: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-/** ISO 4217 alpha-3 currency code, or null when absent/ambiguous. */
+const ISO_CURRENCIES = new Set(
+  typeof (Intl as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf === "function"
+    ? (Intl as unknown as { supportedValuesOf: (k: string) => string[] }).supportedValuesOf("currency")
+    : [],
+);
+
+/** ISO 4217 alpha-3 currency code recognized by Intl, or null. */
 export function parseCurrency(v: unknown): string | null {
   if (typeof v !== "string") return null;
   const c = v.trim().toUpperCase();
-  return /^[A-Z]{3}$/.test(c) ? c : null;
+  if (!/^[A-Z]{3}$/.test(c)) return null;
+  try {
+    new Intl.NumberFormat("en", { style: "currency", currency: c });
+  } catch {
+    return null;
+  }
+  // Intl only checks the code's shape — verify it is a real ISO 4217 code.
+  if (ISO_CURRENCIES.size > 0 && !ISO_CURRENCIES.has(c)) return null;
+  return c;
 }
 
 /**

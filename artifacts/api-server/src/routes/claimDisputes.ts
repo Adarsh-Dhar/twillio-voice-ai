@@ -11,6 +11,8 @@ import {
   DisputeValidationError,
 } from "../services/disputes/disputeService";
 import { analyzeRejection } from "../services/disputes/rejectionAnalyzer";
+import { canTransition } from "../services/workflows/workflowTransitions";
+import { enqueueWorkflowEvent } from "../services/workflows/workflowEventService";
 import { parseSettlementItems } from "../services/disputes/settlementExtractor";
 import { generateAppealDraft } from "../services/disputes/appealGenerator";
 import { createAppealDraft, listAppealDrafts, getAppealDraft, updateAppealDraft } from "../services/disputes/appealVersioning";
@@ -26,25 +28,46 @@ router.get("/", asyncHandler(async (_req, res) => {
 }, "Failed to load disputes"));
 
 router.post("/", asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
   let dispute;
   try {
-    dispute = await createDispute(res.locals.claim.id, req.userId!, {
-      type: String(req.body?.type ?? "other"),
-      insurerReason: typeof req.body?.insurerReason === "string" ? req.body.insurerReason : null,
-      claimedAmount: req.body?.claimedAmount != null ? String(req.body.claimedAmount) : null,
-      offeredAmount: req.body?.offeredAmount != null ? String(req.body.offeredAmount) : null,
-      currency: typeof req.body?.currency === "string" ? req.body.currency : null,
-      deadlineAt: req.body?.deadlineAt ?? null,
-      sourceDocumentId: req.body?.sourceDocumentId ?? null,
-      policyClauseId: req.body?.policyClauseId ?? null,
+    // Dispute record, timeline event, claim status and the durable workflow
+    // event all commit in ONE transaction — the dispute can never exist
+    // without the workflow being notified.
+    dispute = await prisma.$transaction(async (tx) => {
+      const created = await createDispute(claim.id, req.userId!, {
+        type: String(req.body?.type ?? "other"),
+        insurerReason: typeof req.body?.insurerReason === "string" ? req.body.insurerReason : null,
+        claimedAmount: req.body?.claimedAmount != null ? String(req.body.claimedAmount) : null,
+        offeredAmount: req.body?.offeredAmount != null ? String(req.body.offeredAmount) : null,
+        currency: typeof req.body?.currency === "string" ? req.body.currency : null,
+        deadlineAt: req.body?.deadlineAt ?? null,
+        sourceDocumentId: req.body?.sourceDocumentId ?? null,
+        policyClauseId: req.body?.policyClauseId ?? null,
+      }, tx);
+      await tx.claimEvent.create({
+        data: { claimId: claim.id, type: "edit", summary: `Dispute recorded: ${created.type}`, data: { source: "user", disputeId: created.id } },
+      });
+      // Move the claim into the dispute status when the state machine allows.
+      if (canTransition(claim.status, "dispute", "user").allowed) {
+        await tx.claim.update({ where: { id: claim.id }, data: { status: "dispute" } });
+        await tx.claimEvent.create({
+          data: { claimId: claim.id, type: "status_change", summary: `Status: ${claim.status} → dispute`, data: { source: "user", disputeId: created.id } },
+        });
+      }
+      await enqueueWorkflowEvent(tx, {
+        claimId: claim.id,
+        type: "claim.dispute_opened",
+        source: "user",
+        idempotencyKey: `claim.dispute_opened:${claim.id}:${created.id}`,
+        payload: { disputeId: created.id, disputeType: created.type },
+      });
+      return created;
     });
   } catch (err) {
     if (err instanceof DisputeValidationError) { res.status(400).json({ error: err.message }); return; }
     throw err;
   }
-  await prisma.claimEvent.create({
-    data: { claimId: res.locals.claim.id, type: "edit", summary: `Dispute recorded: ${dispute.type}`, data: { source: "user", disputeId: dispute.id } },
-  });
   res.status(201).json(dispute);
 }, "Failed to create dispute"));
 

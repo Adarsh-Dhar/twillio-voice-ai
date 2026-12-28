@@ -6,6 +6,7 @@ import {
   getIntegration,
   updateIntegrationStatus,
   updateIntegrationConfiguration,
+  rotateIntegrationCredential,
   supportedAdapterKeys,
 } from "../services/integrations/integrationManager";
 import { recordAdminAudit } from "../lib/adminAudit";
@@ -98,6 +99,42 @@ router.patch("/:id", asyncHandler(async (req, res) => {
     res.status(msg === "Integration not found" || msg === "insurerDirectoryId not found" ? 404 : 400).json({ error: msg });
   }
 }, "Failed to update integration"));
+
+/**
+ * Credential rotation: accepts ONLY a new secret-manager reference, its
+ * type and an optional expiry. Raw API keys/passwords are rejected by
+ * validateCredentialReference. The actual secret must be rotated in the
+ * external secret manager/provider first — ClaimMate only changes which
+ * reference it uses. Returns metadata only, never the reference itself.
+ */
+router.post("/:id/credentials/rotate", asyncHandler(async (req, res) => {
+  const credentialReference = req.body?.credentialReference;
+  if (typeof credentialReference !== "string" || !credentialReference.trim()) {
+    res.status(400).json({ error: "credentialReference is required (secret-manager pointer only)" });
+    return;
+  }
+  // Reject anything that looks like a raw secret rather than a reference.
+  if (/^[A-Za-z0-9+/=_-]{20,}$/.test(credentialReference.trim()) && !/^(env:|sm:\/\/)/.test(credentialReference.trim())) {
+    res.status(400).json({ error: "Raw credential values are not accepted — provide a secret-manager reference (env:NAME or sm://path)" });
+    return;
+  }
+  try {
+    const credential = await rotateIntegrationCredential(String(req.params.id), {
+      credentialReference: credentialReference.trim(),
+      credentialType: String(req.body?.credentialType ?? ""),
+      expiresAt: req.body?.expiresAt ? new Date(req.body.expiresAt) : null,
+    });
+    await recordAdminAudit({
+      actorId: req.userId ?? "unknown", action: "integration.credential.rotate",
+      targetType: "InsurerIntegration", targetId: String(req.params.id),
+      detail: { credentialType: credential.credentialType, credentialId: credential.id },
+    }).catch(() => {});
+    res.status(201).json(credential);
+  } catch (err) {
+    const msg = (err as Error).message;
+    res.status(msg === "Integration not found" ? 404 : 400).json({ error: msg });
+  }
+}, "Failed to rotate credential"));
 
 router.patch("/:id/status", asyncHandler(async (req, res) => {
   try {

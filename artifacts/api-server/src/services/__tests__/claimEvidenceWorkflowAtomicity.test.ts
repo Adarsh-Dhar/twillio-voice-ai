@@ -49,7 +49,7 @@ function mockReq(method: string, url: string, body: any = {}) {
 
 function drive(req: any, res: any) {
   return new Promise<void>((resolve) => {
-    evidenceRouter.handle(req, res, () => resolve());
+    (evidenceRouter as any).handle(req, res, () => resolve());
     // asyncHandler responds asynchronously; resolve on next tick after handlers
     setImmediate(() => setImmediate(() => resolve()));
   });

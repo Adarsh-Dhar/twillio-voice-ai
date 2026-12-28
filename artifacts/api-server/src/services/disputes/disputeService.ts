@@ -1,4 +1,4 @@
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 import { computeSettlement, toPaise, type SettlementItem, type SettlementComputation } from "./settlementCalculator";
 import { verifyQuotation } from "../documents/sourceVerifier";
 import { logger } from "../../lib/logger";
@@ -32,8 +32,8 @@ export async function createDispute(claimId: string, ownerId: string, input: {
   deadlineAt?: string | Date | null;
   sourceDocumentId?: string | null;
   policyClauseId?: string | null;
-}) {
-  const claim = await prisma.claim.findFirst({
+}, db: Prisma.TransactionClient | typeof prisma = prisma) {
+  const claim = await db.claim.findFirst({
     where: { id: claimId, ownerId },
     select: { id: true, policyId: true },
   });
@@ -51,7 +51,7 @@ export async function createDispute(claimId: string, ownerId: string, input: {
   }
 
   if (input.sourceDocumentId) {
-    const doc = await prisma.contactFile.findFirst({
+    const doc = await db.contactFile.findFirst({
       where: {
         id: input.sourceDocumentId,
         ownerId,
@@ -62,7 +62,7 @@ export async function createDispute(claimId: string, ownerId: string, input: {
     if (!doc) throw new DisputeValidationError("Source document does not belong to this claim or its policy");
   }
   if (input.policyClauseId) {
-    const clause = await prisma.policyClause.findFirst({
+    const clause = await db.policyClause.findFirst({
       where: { id: input.policyClauseId, policyId: claim.policyId ?? "__none__" },
       select: { id: true },
     });
@@ -70,7 +70,7 @@ export async function createDispute(claimId: string, ownerId: string, input: {
   }
 
   const type = DISPUTE_TYPES.includes(input.type as never) ? input.type : "other";
-  return prisma.claimDispute.create({
+  return db.claimDispute.create({
     data: {
       claimId,
       type,

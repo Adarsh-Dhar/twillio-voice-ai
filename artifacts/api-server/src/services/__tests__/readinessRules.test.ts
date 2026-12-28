@@ -75,13 +75,32 @@ describe("readiness requirements", () => {
     expect(r.status).toBe("needs_review");
   });
 
-  it("a classified or verified-fact bill passes", () => {
+  it("filename or heuristic type alone never passes the bill check", () => {
     const byType = evaluateRequirement(req("hospital_bill_present"), snap({
-      files: [{ id: "f1", filename: "scan001.pdf", documentType: "hospital_bill", processingStatus: "processed" }],
+      files: [{ id: "f1", filename: "scan001.pdf", documentType: "bill", processingStatus: "completed" }],
     }));
-    expect(byType.status).toBe("passed");
+    expect(byType.status).toBe("needs_review");
+  });
+
+  it("verified bill evidence linked to a completed file passes", () => {
+    const res = evaluateRequirement(req("hospital_bill_present"), snap({
+      files: [{ id: "f1", filename: "scan001.pdf", documentType: "bill", processingStatus: "completed" }],
+      evidence: [{
+        id: "e1", code: "hospital_bill", title: "Hospital bill",
+        status: "verified", responsiblePartyId: null, sourceFileId: "f1",
+      }],
+    }));
+    expect(res.status).toBe("passed");
+  });
+
+  it("a source-verified bill fact with quote and page passes", () => {
     const byFact = evaluateRequirement(req("hospital_bill_present"), snap({
-      facts: [{ factKey: "total_bill_amount", normalizedValue: "50000", verificationStatus: "verified" }],
+      files: [{ id: "f1", filename: "scan001.pdf", documentType: "bill", processingStatus: "completed" }],
+      facts: [{
+        factKey: "hospital_bill_total", normalizedValue: "50000",
+        verificationStatus: "verified", currency: "INR",
+        fileId: "f1", sourcePage: 1, sourceQuote: "Total 50000",
+      }],
     }));
     expect(byFact.status).toBe("passed");
   });

@@ -14,12 +14,12 @@ export function WorkflowStageTimeline({ steps, currentStage, instanceSteps }: { 
         const instep = (instanceSteps ?? []).find((i: any) => i.stepCode === s.stepCode);
         const status = instep?.status ?? (s.stepCode === currentStage ? 'active' : 'pending');
         return (
-          <li key={s.stepCode} className="flex items-center gap-2 rounded-lg border border-card-border px-3 py-2 text-sm">
+          <li key={s.stepCode} className={`flex items-center gap-2 rounded-lg border border-card-border px-3 py-2 text-sm ${status === 'skipped' ? 'opacity-50' : ''}`}>
             <span className={status === 'completed' ? 'text-green-600' : status === 'active' ? 'text-blue-600' : 'text-muted-foreground'}>
               {STATUS_ICON[status] ?? '○'}
             </span>
             <div className="min-w-0 flex-1">
-              <p className="font-medium">{s.name}</p>
+              <p className={`font-medium ${status === 'skipped' ? 'line-through' : ''}`}>{s.name}</p>
               <p className="text-xs text-muted-foreground">
                 {s.stepCode}
                 {s.triggerType && ` · trigger: ${s.triggerType}`}

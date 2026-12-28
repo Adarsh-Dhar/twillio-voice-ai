@@ -1,3 +1,4 @@
+import { prisma } from "@workspace/db-prisma";
 import { createAdapter } from "../integrationRegistry";
 import { recordIntegrationEvent } from "./claimSync";
 import { getIntegrationForClaim } from "./integrationForClaim";
@@ -27,7 +28,7 @@ export async function syncEligibility(opts: {
       claimId: opts.claimId,
       policyNumber: claim.policy?.policyNumber ?? claim.policyNumber,
     });
-    await recordIntegrationEvent({
+    await recordIntegrationEvent(prisma, {
       integrationId: integration.id,
       claimId: opts.claimId,
       eventType: "eligibility_check",

@@ -73,7 +73,7 @@ export async function syncDocument(opts: {
       idempotencyKey,
     });
     if (!result.supported) {
-      await recordIntegrationEvent({
+      await recordIntegrationEvent(prisma, {
         integrationId: integration.id,
         claimId: opts.claimId,
         eventType: "document_sync_unsupported",
@@ -81,7 +81,7 @@ export async function syncDocument(opts: {
       }).catch(() => {});
       return { ok: false, reason: result.reason ?? "unsupported" };
     }
-    await recordIntegrationEvent({
+    await recordIntegrationEvent(prisma, {
       integrationId: integration.id,
       claimId: opts.claimId,
       eventType: "document_sync",
@@ -90,7 +90,7 @@ export async function syncDocument(opts: {
     return { ok: true, reference: result.reference ?? null };
   } catch (err) {
     logger.warn({ err: (err as Error).message }, "document sync failed");
-    await recordIntegrationEvent({
+    await recordIntegrationEvent(prisma, {
       integrationId: integration.id,
       claimId: opts.claimId,
       eventType: "document_sync_error",

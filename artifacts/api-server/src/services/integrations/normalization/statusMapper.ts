@@ -16,8 +16,11 @@ const STATUS_MAP: Record<string, string> = {
   "under review": "under_review",
   assessment: "under_review",
   approved: "approved",
-  settled: "approved",
-  paid: "approved",
+  // "settled" is insurer-specific — it does NOT reliably mean payment
+  // completed, so it stays unknown unless an adapter documents otherwise.
+  settled: "unknown",
+  paid: "paid",
+  payment_completed: "paid",
   partially_approved: "partially_approved",
   rejected: "rejected",
   declined: "rejected",

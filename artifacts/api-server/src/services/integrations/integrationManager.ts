@@ -20,9 +20,33 @@ export interface IntegrationInput {
 
 const TYPES = ["manual", "voice", "api", "edi", "sftp"];
 const ENVIRONMENTS = ["sandbox", "production"];
+const CREDENTIAL_TYPES = ["api_key", "oauth", "basic", "certificate", "portal"];
+
+const CAPABILITY_KEYS = [
+  "eligibility", "preAuthorization", "claimSubmission", "documentUpload",
+  "claimStatus", "supplementaryDocuments", "settlementDetails",
+] as const;
+
+/** Capability keys that could smuggle secrets — never accepted via PATCH.
+ *  Matches secret-like key NAMES (apiKey, client_secret, access_token…), not
+ *  innocent endpoints like tokenUrl. */
+const FORBIDDEN_CONFIG_KEYS = /secret|password|passwd|credential|private[-_]?key|authorization|api[-_]?key|apikey|(^|_)token($|_)|access[-_]?token|refresh[-_]?token/i;
 
 export function supportedAdapterKeys() {
   return adapterKeys();
+}
+
+/** Validate a capabilities map: known keys only, boolean values only. */
+function sanitizeCapabilities(input: Record<string, unknown>): Record<string, boolean> {
+  const caps: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (!CAPABILITY_KEYS.includes(k as (typeof CAPABILITY_KEYS)[number])) {
+      throw new Error(`unknown capability "${k}"`);
+    }
+    if (typeof v !== "boolean") throw new Error(`capability "${k}" must be a boolean`);
+    caps[k] = v;
+  }
+  return caps;
 }
 
 export async function createIntegration(input: IntegrationInput) {
@@ -32,11 +56,29 @@ export async function createIntegration(input: IntegrationInput) {
   if (!adapterKeys().includes(input.adapterKey)) {
     throw new Error(`adapterKey must be one of ${adapterKeys().join(", ")}`);
   }
+  if (input.environment !== undefined && !ENVIRONMENTS.includes(input.environment)) {
+    throw new Error(`environment must be one of ${ENVIRONMENTS.join(", ")}`);
+  }
+  if (input.insurerDirectoryId) {
+    const dir = await prisma.insurerDirectory.findUnique({
+      where: { id: input.insurerDirectoryId },
+      select: { id: true },
+    });
+    if (!dir) throw new Error("insurerDirectoryId not found");
+  }
   if (input.credentialReference) {
     const err = validateCredentialReference(input.credentialReference);
     if (err) throw new Error(err);
   }
-  const capabilities = { ...ALL_CAPABILITIES_OFF, ...(input.capabilities ?? {}) };
+  const credentialType = input.credentialType ?? "api_key";
+  if (input.credentialReference && !CREDENTIAL_TYPES.includes(credentialType)) {
+    throw new Error(`credentialType must be one of ${CREDENTIAL_TYPES.join(", ")}`);
+  }
+  const capabilities = {
+    ...ALL_CAPABILITIES_OFF,
+    ...(input.capabilities ? sanitizeCapabilities(input.capabilities as Record<string, unknown>) : {}),
+  };
+  const configuration = sanitizeConfiguration(input.configuration);
 
   return prisma.insurerIntegration.create({
     data: {
@@ -44,15 +86,15 @@ export async function createIntegration(input: IntegrationInput) {
       insurerContactId: input.insurerContactId ?? null,
       integrationType: input.integrationType,
       adapterKey: input.adapterKey,
-      environment: ENVIRONMENTS.includes(input.environment ?? "") ? input.environment! : "sandbox",
+      environment: input.environment ?? "sandbox",
       status: input.environment === "production" ? "configured" : "sandbox",
       capabilities: capabilities as object,
-      configuration: (input.configuration ?? undefined) as object | undefined,
+      configuration: (configuration ?? undefined) as object | undefined,
       credentials: input.credentialReference
         ? {
             create: {
               credentialReference: input.credentialReference,
-              credentialType: input.credentialType ?? "api_key",
+              credentialType,
             },
           }
         : undefined,
@@ -89,16 +131,6 @@ export async function updateIntegrationStatus(id: string, status: string) {
   }
   return prisma.insurerIntegration.update({ where: { id }, data: { status } });
 }
-
-const CAPABILITY_KEYS = [
-  "eligibility", "preAuthorization", "claimSubmission", "documentUpload",
-  "claimStatus", "supplementaryDocuments", "settlementDetails",
-] as const;
-
-/** Configuration keys that could smuggle secrets — never accepted via PATCH.
- *  Matches secret-like key NAMES (apiKey, client_secret, access_token…), not
- *  innocent endpoints like tokenUrl. */
-const FORBIDDEN_CONFIG_KEYS = /secret|password|passwd|credential|private[-_]?key|authorization|api[-_]?key|apikey|(^|_)token($|_)|access[-_]?token|refresh[-_]?token/i;
 
 function assertNoSecretKeys(value: unknown, path: string) {
   if (Array.isArray(value)) {
@@ -179,15 +211,10 @@ export async function updateIntegrationConfiguration(
     data.environment = input.environment;
   }
   if (input.capabilities !== undefined && input.capabilities !== null) {
-    const caps: Record<string, boolean> = {};
-    for (const [k, v] of Object.entries(input.capabilities)) {
-      if (!CAPABILITY_KEYS.includes(k as (typeof CAPABILITY_KEYS)[number])) {
-        throw new Error(`unknown capability "${k}"`);
-      }
-      if (typeof v !== "boolean") throw new Error(`capability "${k}" must be a boolean`);
-      caps[k] = v;
-    }
-    data.capabilities = { ...ALL_CAPABILITIES_OFF, ...caps } as object;
+    data.capabilities = {
+      ...ALL_CAPABILITIES_OFF,
+      ...sanitizeCapabilities(input.capabilities),
+    } as object;
   }
   if (input.configuration !== undefined) {
     const sanitized = sanitizeConfiguration(input.configuration);
@@ -256,4 +283,61 @@ export async function getClaimCapabilities(claimId: string) {
       ? { adapterKey: "manual", capabilities: manual.capabilities, note: "Manual workflow fallback always available" }
       : null,
   };
+}
+
+/**
+ * Rotate an integration's credential reference. The actual secret must
+ * already be rotated in the external secret manager/provider — this only
+ * revokes the previous active reference and activates the new pointer, in
+ * one transaction so an integration never ends up with zero or two active
+ * credentials. Raw secrets are never accepted or stored.
+ */
+export async function rotateIntegrationCredential(
+  integrationId: string,
+  input: {
+    credentialReference: string;
+    credentialType: string;
+    expiresAt?: Date | null;
+  },
+) {
+  const referenceError = validateCredentialReference(input.credentialReference);
+  if (referenceError) {
+    throw new Error(referenceError);
+  }
+  if (!CREDENTIAL_TYPES.includes(input.credentialType)) {
+    throw new Error(`credentialType must be one of ${CREDENTIAL_TYPES.join(", ")}`);
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const integration = await tx.insurerIntegration.findUnique({
+      where: { id: integrationId },
+      select: { id: true },
+    });
+    if (!integration) {
+      throw new Error("Integration not found");
+    }
+
+    await tx.integrationCredential.updateMany({
+      where: { integrationId, status: "active" },
+      data: { status: "revoked" },
+    });
+
+    return tx.integrationCredential.create({
+      data: {
+        integrationId,
+        credentialReference: input.credentialReference,
+        credentialType: input.credentialType,
+        status: "active",
+        expiresAt: input.expiresAt ?? null,
+        lastRotatedAt: new Date(),
+      },
+      select: {
+        id: true,
+        credentialType: true,
+        status: true,
+        expiresAt: true,
+        lastRotatedAt: true,
+      },
+    });
+  });
 }

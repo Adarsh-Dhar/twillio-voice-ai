@@ -12,6 +12,7 @@ export const WORKFLOW_EVENTS = [
   "insurer.decision",
   "settlement.received",
   "claim.closed",
+  "claim.dispute_opened",
   // Cashless lifecycle events — also backend-derived only.
   "preauth.received",
   "treatment.completed",

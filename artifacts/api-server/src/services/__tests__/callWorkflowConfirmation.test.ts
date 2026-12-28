@@ -4,7 +4,8 @@ const { prisma, tx, stubRouter } = vi.hoisted(() => {
   const stubRouter = ((_req: any, _res: any, next: any) => next()) as any;
   const tx = {
     claim: { update: vi.fn(), findUnique: vi.fn() },
-    claimEvent: { update: vi.fn() },
+    claimEvent: { update: vi.fn(), create: vi.fn() },
+    claimAction: { create: vi.fn(), upsert: vi.fn() },
     call: { findUnique: vi.fn() },
     claimEvidenceRequirement: { count: vi.fn() },
     extractedFact: { count: vi.fn() },
@@ -104,7 +105,7 @@ async function confirm(body: any, eventData: any, partyRole = "insurer", claimTy
   const req = { method: "POST", url: "/c1/events/ev1/confirm", body, params: {}, query: {}, userId: "u1", headers: {} } as any;
   const res = mockRes();
   await new Promise<void>((resolve) => {
-    claimsRouter.handle(req, res, () => resolve());
+    (claimsRouter as any).handle(req, res, () => resolve());
     setImmediate(() => setImmediate(() => resolve()));
   });
   return res;
@@ -212,5 +213,26 @@ describe("call confirmation → workflow events", () => {
     for (const c of tx.workflowEventOutbox.create.mock.calls) {
       expect(c[0].data.source).toBe("user");
     }
+  });
+
+  it.each(["pending", "rejected"])("a %s pre-authorization is recorded but never advances the workflow", async (status) => {
+    const res = await confirm({ confirmPreAuthorization: true }, {
+      cashlessMilestones: {
+        preAuthorization: { status, reference: "PA-9", sourceQuote: status },
+      },
+    });
+    expect(res.statusCode).toBe(204);
+    expect(emittedTypes()).not.toContain("preauth.received");
+    // The confirmed result stays on the timeline…
+    expect(tx.claimEvent.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        claimId: "c1",
+        summary: `Pre-authorization ${status}`,
+      }),
+    }));
+    // …and a follow-up action is created for pending/rejected outcomes.
+    expect(tx.claimAction.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ claimId: "c1", status: "active" }),
+    }));
   });
 });

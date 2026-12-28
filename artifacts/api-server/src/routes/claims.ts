@@ -305,16 +305,47 @@ router.post("/:claimId/events/:eventId/confirm", asyncHandler(async (req, res) =
         });
       }
       // Pre-authorization requires a cashless claim, an insurer/TPA call and
-      // a proposal actually extracted from that call's transcript.
+      // a proposal actually extracted from that call's transcript. Only an
+      // approved result may advance the workflow — pending/rejected outcomes
+      // are recorded but must never be treated as approval to proceed.
       if (
         claim.claimType === "cashless" &&
         confirmPreAuthorization &&
         milestones?.preAuthorization?.status
       ) {
-        await emit("preauth.received", {
-          status: milestones.preAuthorization.status,
-          reference: milestones.preAuthorization.reference ?? null,
-        });
+        const status = milestones.preAuthorization.status;
+        if (status === "approved") {
+          await emit("preauth.received", {
+            status,
+            reference: milestones.preAuthorization.reference ?? null,
+          });
+        } else {
+          await tx.claimEvent.create({
+            data: {
+              claimId: claim.id,
+              type: "edit",
+              summary: `Pre-authorization ${status}`,
+              data: { source: "user", status, via: "call_confirmation" },
+            },
+          });
+          await tx.claimAction.upsert({
+            where: { dedupeKey: `preauth-followup:${claim.id}:${event.id}` },
+            create: {
+              claimId: claim.id,
+              category: "follow_up",
+              title: `Follow up on pre-authorization (${status})`,
+              description:
+                status === "rejected"
+                  ? "The insurer/TPA rejected pre-authorization. Do not proceed with treatment under this approval — contact the insurer/TPA for the reason and next steps."
+                  : "Pre-authorization is still pending. Follow up with the insurer/TPA and record the outcome.",
+              status: "active",
+              requiresApproval: false,
+              sourceEventId: event.id,
+              dedupeKey: `preauth-followup:${claim.id}:${event.id}`,
+            },
+            update: {},
+          });
+        }
       }
     }
 

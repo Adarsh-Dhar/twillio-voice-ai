@@ -32,9 +32,9 @@ export const TRANSITIONS: Transition[] = [
   { from: ["submitted"], to: "under_review", sources: ["verified", "integration", "system", "user"], description: "Insurer acknowledged / under review" },
   { from: ["under_review"], to: "additional_info_requested", sources: ["verified", "integration"], description: "Insurer requested more information" },
   { from: ["additional_info_requested", "under_review"], to: "under_review", sources: ["system"], description: "Additional information provided" },
-  { from: ["under_review", "submitted"], to: "approved", sources: ["verified", "user"], description: "Insurer approved (requires verified evidence or user confirmation)" },
-  { from: ["under_review", "submitted"], to: "partially_approved", sources: ["verified", "user"], description: "Insurer partially approved" },
-  { from: ["under_review", "submitted"], to: "rejected", sources: ["verified", "user"], description: "Insurer rejected" },
+  { from: ["under_review", "submitted"], to: "approved", sources: ["verified", "user", "integration"], description: "Insurer approved (requires verified evidence or user confirmation)" },
+  { from: ["under_review", "submitted"], to: "partially_approved", sources: ["verified", "user", "integration"], description: "Insurer partially approved" },
+  { from: ["under_review", "submitted"], to: "rejected", sources: ["verified", "user", "integration"], description: "Insurer rejected" },
   // Actual payment is distinct from a settlement offer — only a confirmed
   // payment (verified integration or explicit policyholder confirmation)
   // may move the claim to paid.

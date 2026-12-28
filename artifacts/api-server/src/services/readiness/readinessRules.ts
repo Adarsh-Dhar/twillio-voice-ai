@@ -44,8 +44,16 @@ export interface ClaimSnapshot {
     insurerName: string | null;
   } | null;
   files: { id: string; filename: string; documentType: string | null; processingStatus: string }[];
-  evidence: { id: string; code: string; title: string; status: string; responsiblePartyId: string | null }[];
-  facts: { factKey: string; normalizedValue: string | null; verificationStatus?: string | null; currency?: string | null }[];
+  evidence: { id: string; code: string; title: string; status: string; responsiblePartyId: string | null; sourceFileId?: string | null }[];
+  facts: {
+    factKey: string;
+    normalizedValue: string | null;
+    verificationStatus?: string | null;
+    currency?: string | null;
+    fileId?: string | null;
+    sourcePage?: number | null;
+    sourceQuote?: string | null;
+  }[];
   parties: { id: string; role: string; name: string }[];
   disputes: { id: string; status: string }[];
 }

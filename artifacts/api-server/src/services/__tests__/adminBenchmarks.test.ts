@@ -34,7 +34,7 @@ function drive(method: string, url: string, body: any = {}) {
   const req = { method, url, body, params: {}, query: {}, userId: "admin-1", headers: {} } as any;
   const res = mockRes();
   return new Promise<any>((resolve) => {
-    benchmarksRouter.handle(req, res, () => resolve(res));
+    (benchmarksRouter as any).handle(req, res, () => resolve(res));
     setImmediate(() => setImmediate(() => resolve(res)));
   });
 }

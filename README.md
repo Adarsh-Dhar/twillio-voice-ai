@@ -1,39 +1,98 @@
 # ClaimMate
 
-A single-user AI insurance claims assistant. One policyholder account manages claims,
-insurers, policy documents and call transcripts; an AI voice agent (Gemini Live + Twilio)
-makes outbound calls to insurers on the user's behalf.
+An AI-assisted health-insurance claim management platform. One policyholder
+account manages claims, policies, insurer contacts, documents and call
+transcripts; an AI voice agent (Gemini Live + Twilio) communicates with
+insurers on the user's behalf, and a deterministic workflow engine tracks each
+claim from intake to settlement, dispute or closure.
 
 ## Product model
 
-- **User** — a single policyholder account, created via Google sign-in. All users are
-  individuals; there is no business/service-provider role.
+- **User** — a policyholder account, created via Google sign-in. All end users
+  are individuals; there is no business/service-provider role.
+- **Platform admin** — a separate, privileged surface (`/admin/*`, gated by
+  `requirePlatformAdmin`) for insurer directory management, integration
+  configuration, benchmarks and platform operations. Admin actions are audit
+  logged (`AdminAuditEvent`).
 - **Insurer contacts** — records the user creates manually (name, phone, email,
-  department). Insurers never register or log in; `POST /api/contacts` creates them.
-  These are stored as locally owned `Account` rows with `isService: true` so they stay
-  distinguishable from login accounts (`isService: false`, `ownerId: null`).
-- **Claims** — the central unit. Each claim links an insurer contact, policy documents,
-  AI analysis (missing documents, rejection analysis, settlement comparison, appeal
-  drafts), a timeline of events, and call transcripts. AI-proposed claim updates
-  require human approval.
+  department). External insurers do **not** need ClaimMate accounts; they are
+  reached through user-managed contacts, the voice agent, or integrations.
+  These are stored as locally owned `Account` rows with `isService: true` so
+  they stay distinguishable from login accounts (`isService: false`).
+- **Claims** — the central unit. Each claim links an insurer contact, policy
+  documents, AI analysis, a timeline of events, parties, evidence
+  requirements, extracted facts, disputes/appeals, settlement valuations and
+  calls. AI-proposed updates require human confirmation before they affect
+  the workflow.
+
+## Modules
+
+```
+ClaimMate
+├── Policy Intelligence      — policy documents, clauses, coverage evaluation
+├── Claim Intelligence       — claim record, AI analysis, copilot
+├── Voice Communication      — Gemini Live + Twilio outbound calls, transcripts
+├── Claim Resolution         — actions, reminders, coordination
+├── Disputes and Appeals     — rejection analysis, settlement comparison,
+│                              appeal drafting and versioning
+├── Settlement Valuation     — expense matching, settlement calculator
+├── Third-party Coordination — claim parties (hospital, TPA, doctor)
+├── Insurer Integrations     — adapter framework (manual/voice/api/edi/sftp),
+│                              status sync, document sync, eligibility
+├── Workflow Engine          — versioned step definitions, SLA clocks,
+│                              durable event outbox, deterministic transitions
+└── Platform Administration  — insurer directory, integrations, benchmarks,
+                               audit trail
+```
+
+### User-facing vs admin vs integration surfaces
+
+- **User-facing claim features** — everything under `/claims/*` and the
+  individual app routes (`/claims`, `/calls`, `/contacts`, readiness,
+  disputes, valuation, workflow timeline).
+- **Platform-admin operations** — `/admin/*` routes (integrations,
+  insurers, benchmarks) protected by `requirePlatformAdmin`; every mutation
+  writes an `AdminAuditEvent`.
+- **Generic integration framework** — the `InsurerAdapter` contract and
+  adapter registry (`manual`, `voice`, `api`, `edi`, `sftp`). Adapters
+  declare capabilities explicitly; unsupported operations return an explicit
+  `supported: false` result — never a simulated success.
+- **Real insurer-specific integrations** — require partner documentation,
+  credentials, a sandbox account and a provider-specific adapter. The generic
+  `api` adapter is a framework, not proof of insurer connectivity.
 
 ## Architecture
 
-- `artifacts/api-server` — Express + Prisma API. Routes: `auth`, `claims`, `calls`,
-  `contacts`, `contactFiles`, `twilioWebhooks`, `health`.
-- `artifacts/phone-agent` — React + Vite frontend. `IndividualApp` is the only app;
-  routes are `/claims`, `/claims/:id`, `/calls`, `/contacts`, `/contacts/:id`.
+- `artifacts/api-server` — Express + Prisma API.
+- `artifacts/phone-agent` — React + Vite frontend (`IndividualApp`).
 - `prisma/` — schema and migrations at the repo root.
+- `lib/` — shared workspace libraries.
 
-## Removed from the original phone-agent codebase
+## Workflow engine
 
-Business accounts and dashboards, role selection, Google Calendar booking, generic
-tasks/calendar/knowledge/questions/personal-assistant features, agent autonomy
-settings, intro calls, business hours/closures, the generic task scheduler,
-Resend/WhatsApp fallback messaging, and the `calendar.events` Google OAuth scope.
+Claims follow versioned `WorkflowDefinition`s (reimbursement and cashless
+have different step sequences; definitions are never mutated — new versions
+are published). Events reach the engine through a durable
+`WorkflowEventOutbox` written in the same transaction as the business change;
+a worker applies them with row locking, retries and dead-lettering. Claim
+status transitions are a separate deterministic state machine
+(`workflowTransitions.ts`) that only accepts backend-derived sources — never
+request bodies.
 
-Shared call infrastructure (Conversation/Message models, transcripts, consent and
-AI-disclosure handling) is intentionally preserved — the voice pipeline depends on it.
+Key invariants:
+
+- Only an **approved** pre-authorization advances a cashless claim to
+  treatment; pending/rejected outcomes are recorded with a follow-up action.
+- An insurer decision arriving before acknowledgement still completes both
+  steps — receipt of a decision proves the claim was received.
+- Rejected claims branch to dispute resolution, never to settlement;
+  approved/partially-approved claims branch to settlement and skip dispute.
+- `settlement.received` only marks a claim paid when `paymentConfirmed` is
+  true; approval alone never means paid.
+- Readiness document checks require verified evidence or source-verified
+  facts — a filename or heuristic document type never passes.
+- Financial reconciliation uses Decimal arithmetic with the currency's own
+  minor-unit precision (e.g. JPY 0, INR/USD 2, KWD 3).
 
 ## Running Tests
 
@@ -71,3 +130,5 @@ See `.env.example` for the full list. Required for core functionality:
 - `TWILIO_ALLOWED_NUMBERS` - dial allowlist; keep it restrictive until a per-user
   destination policy replaces it
 - `TWILIO_OWNER_NUMBER` - handoff destination
+- `SECRET_MANAGER_BASE_URL` / `SECRET_MANAGER_TOKEN` - optional external secret
+  manager for `sm://` credential references (env:NAME works without it)

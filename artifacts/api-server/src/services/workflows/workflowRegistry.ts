@@ -25,6 +25,7 @@ const REIMBURSEMENT_STEPS: StepSeed[] = [
   { stepCode: "insurer_acknowledgement", name: "Insurer acknowledgement", triggerType: "insurer.acknowledged", slaHours: 24 },
   { stepCode: "insurer_decision", name: "Insurer decision", triggerType: "insurer.decision", slaHours: 720 },
   { stepCode: "settlement", name: "Settlement", triggerType: "settlement.received", slaHours: null },
+  { stepCode: "dispute", name: "Dispute resolution", triggerType: "claim.dispute_opened", slaHours: 72 },
   { stepCode: "resolution", name: "Resolution and closure", triggerType: "claim.closed", slaHours: null },
 ];
 
@@ -36,6 +37,7 @@ const CASHLESS_STEPS: StepSeed[] = [
   { stepCode: "insurer_acknowledgement", name: "Insurer acknowledgement", triggerType: "insurer.acknowledged", slaHours: 24 },
   { stepCode: "insurer_decision", name: "Insurer decision", triggerType: "insurer.decision", slaHours: 720 },
   { stepCode: "settlement", name: "Settlement", triggerType: "settlement.received", slaHours: null },
+  { stepCode: "dispute", name: "Dispute resolution", triggerType: "claim.dispute_opened", slaHours: 72 },
   { stepCode: "resolution", name: "Resolution and closure", triggerType: "claim.closed", slaHours: null },
 ];
 

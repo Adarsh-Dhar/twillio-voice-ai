@@ -1,6 +1,5 @@
 import Decimal from "decimal.js";
 import {
-  fileTypes,
   type ClaimSnapshot,
   type CheckResult,
   type RequirementDef,
@@ -33,21 +32,60 @@ function ev(
 const EVIDENCE_NEEDS_REVIEW = new Set(["uploaded"]);
 const EVIDENCE_OUTSTANDING = new Set(["missing", "requested", "rejected"]);
 
-/**
- * Parse a canonical money string into Decimal. The extraction layer stores
- * canonical numeric strings (no symbols or locale grouping); anything else
- * returns null rather than being guessed.
- */
-function parseCanonicalMoney(value: string | null): Decimal | null {
-  if (!value) return null;
-  const normalized = value.trim();
-  if (!/^-?\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
+const ISO_CURRENCIES = new Set(
+  typeof (Intl as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf === "function"
+    ? (Intl as unknown as { supportedValuesOf: (k: string) => string[] }).supportedValuesOf("currency")
+    : [],
+);
+
+/** Minor-unit decimal places for a valid ISO 4217 currency, or null. */
+function currencyScale(currency: string): number | null {
   try {
-    const amount = new Decimal(normalized);
-    return amount.isFinite() ? amount : null;
+    const scale = new Intl.NumberFormat("en", {
+      style: "currency",
+      currency,
+    }).resolvedOptions().maximumFractionDigits ?? null;
+    // Intl accepts well-formed but unknown codes (e.g. "AAA") — require a
+    // real ISO 4217 currency when the platform can enumerate them.
+    if (scale !== null && ISO_CURRENCIES.size > 0 && !ISO_CURRENCIES.has(currency.toUpperCase())) {
+      return null;
+    }
+    return scale;
   } catch {
     return null;
   }
+}
+
+/**
+ * Parse a canonical money string into Decimal using the currency's own
+ * minor-unit precision. The extraction layer stores canonical numeric
+ * strings (no symbols or locale grouping); anything else — including
+ * amounts with more fractional digits than the currency supports —
+ * returns null rather than being silently rounded into a pass.
+ */
+function parseCanonicalMoney(value: string | null, currency: string): Decimal | null {
+  if (!value) return null;
+  const scale = currencyScale(currency);
+  if (scale === null) return null;
+  const normalized = value.trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(normalized)) return null;
+  const fraction = normalized.split(".")[1] ?? "";
+  if (fraction.length > scale) return null;
+  try {
+    const amount = new Decimal(normalized);
+    return amount.isFinite() ? amount.toDecimalPlaces(scale) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A document reference only counts as evidence when it points at a file
+ * whose extraction actually completed — partial/failed processing and
+ * filename-only classification never qualify.
+ */
+function completedFile(snap: ClaimSnapshot, fileId: string | null | undefined): boolean {
+  return !!fileId && snap.files.some((f) => f.id === fileId && f.processingStatus === "completed");
 }
 
 export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): CheckResult {
@@ -129,27 +167,59 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
     }
 
     case "hospital_bill_present": {
-      // Classified document types and verified facts count; a filename alone does not.
-      const typeMatch = [...fileTypes(snap)].some((t) => /bill|invoice/.test(t));
-      const verifiedFact = facts.some((f) => /bill|invoice|itemized|total/i.test(f.factKey) && f.verificationStatus === "verified");
-      const nameOnly = files.some((f) => /bill|invoice|receipt|statement/i.test(f.filename));
-      if (typeMatch || verifiedFact) {
-        return ev(req, "passed", "A classified hospital bill is on file.");
+      // A filename or a heuristic documentType is NOT proof a bill exists —
+      // require verified evidence linked to a completed source file, or a
+      // source-verified financial fact (quote + page + completed file).
+      const verifiedEvidence = evidence.some(
+        (item) =>
+          /bill|invoice/i.test(`${item.code} ${item.title}`) &&
+          item.status === "verified" &&
+          completedFile(snap, item.sourceFileId),
+      );
+      const verifiedFact = facts.some(
+        (fact) =>
+          fact.factKey === "hospital_bill_total" &&
+          fact.verificationStatus === "verified" &&
+          !!fact.sourceQuote &&
+          fact.sourcePage != null &&
+          completedFile(snap, fact.fileId),
+      );
+      if (verifiedEvidence || verifiedFact) {
+        return ev(req, "passed",
+          "Hospital bill supported by verified evidence or a source-verified financial fact.");
       }
-      return ev(req, nameOnly ? "needs_review" : "needs_review",
-        nameOnly ? "A bill-like filename exists but the document is not yet classified or verified." : "No hospital bill detected among uploaded documents.",
-        { sourceReferences: files.slice(0, 10).map((f) => ({ fileId: f.id, filename: f.filename, documentType: f.documentType })) });
+      const nameOnly = files.some((f) => /bill|invoice|receipt|statement/i.test(f.filename));
+      return ev(req, "needs_review",
+        nameOnly
+          ? "A bill-like filename exists but the document is not yet verified against its source."
+          : "A hospital bill has not yet been verified against its source document.",
+        { sourceReferences: files.slice(0, 10).map((f) => ({ fileId: f.id, filename: f.filename, documentType: f.documentType, processingStatus: f.processingStatus })) });
     }
 
     case "discharge_summary_present": {
-      const typeMatch = [...fileTypes(snap)].some((t) => /discharge|summary|medical_record/.test(t));
-      const verifiedFact = facts.some((f) => /discharge|summary|diagnosis|admission/i.test(f.factKey) && f.verificationStatus === "verified");
-      const nameOnly = files.some((f) => /discharge|summary/i.test(f.filename));
-      if (typeMatch || verifiedFact) {
-        return ev(req, "passed", "Discharge summary / medical record on file.");
+      const verifiedEvidence = evidence.some(
+        (item) =>
+          /discharge|summary|medical_record/i.test(`${item.code} ${item.title}`) &&
+          item.status === "verified" &&
+          completedFile(snap, item.sourceFileId),
+      );
+      const verifiedFact = facts.some(
+        (fact) =>
+          /discharge|summary|diagnosis|admission|medical_record/i.test(fact.factKey) &&
+          fact.verificationStatus === "verified" &&
+          !!fact.sourceQuote &&
+          fact.sourcePage != null &&
+          completedFile(snap, fact.fileId),
+      );
+      if (verifiedEvidence || verifiedFact) {
+        return ev(req, "passed",
+          "Discharge summary / medical record supported by verified evidence or a source-verified fact.");
       }
+      const nameOnly = files.some((f) => /discharge|summary/i.test(f.filename));
       return ev(req, "needs_review",
-        nameOnly ? "A discharge-summary-like filename exists but the document is not yet classified or verified." : "No discharge summary detected.");
+        nameOnly
+          ? "A discharge-summary-like filename exists but the document is not yet verified against its source."
+          : "A discharge summary has not yet been verified against its source document.");
     }
 
     case "facts_extracted":
@@ -181,22 +251,26 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
           "Verified monetary facts contain missing or mismatched currencies. Manual reconciliation is required.");
       }
       const parsed = amountFacts
-        .map((f) => ({ value: parseCanonicalMoney(f.normalizedValue), factKey: f.factKey }))
+        .map((f) => ({
+          value: parseCanonicalMoney(f.normalizedValue, expectedCurrency),
+          factKey: f.factKey,
+        }))
         .filter((f): f is { value: Decimal; factKey: string } => f.value !== null);
       if (parsed.length === 0) {
         return ev(req, "needs_review",
-          "Verified monetary values could not be parsed safely.");
+          "Verified monetary values could not be parsed safely for the policy currency.");
       }
-      const claimed = parseCanonicalMoney(claim.claimAmount);
+      const claimed = parseCanonicalMoney(claim.claimAmount, expectedCurrency);
       if (!claimed || claimed.lte(0)) {
-        return ev(req, "needs_review", "Claim amount is missing or invalid.");
+        return ev(req, "needs_review", "Claim amount is missing or invalid for the policy currency.");
       }
       // Relative tolerance for rounding and minor representation differences.
       const tolerance = claimed.abs().mul("0.02");
       const matched = parsed.some((item) => item.value.minus(claimed).abs().lte(tolerance));
+      const scale = currencyScale(expectedCurrency)!;
       const refs = parsed.map((item) => ({
         factKey: item.factKey,
-        amount: item.value.toFixed(2),
+        amount: item.value.toFixed(scale),
         currency: expectedCurrency,
       }));
       if (matched) {
