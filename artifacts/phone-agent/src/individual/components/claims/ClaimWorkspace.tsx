@@ -1,0 +1,74 @@
+import { useState } from 'react';
+import { Sparkles } from 'lucide-react';
+import { Link } from 'wouter';
+import { API_BASE_URL, apiFetch } from '@/lib/api/shared';
+import { OverviewTab } from './tabs/OverviewTab';
+import { EvidenceTab } from './tabs/EvidenceTab';
+import { PolicyTab } from './tabs/PolicyTab';
+import { ActionsTab } from './tabs/ActionsTab';
+import { PartiesTab } from './tabs/PartiesTab';
+import { DisputesTab } from './tabs/DisputesTab';
+import { ClaimCopilotPanel } from './copilot/ClaimCopilotPanel';
+
+const TABS = ['overview', 'evidence', 'policy', 'actions', 'parties', 'disputes'] as const;
+type Tab = (typeof TABS)[number];
+
+export function ClaimWorkspace({ claim, send, busy, reload }: {
+  claim: any;
+  send: (path: string, method: string, body?: object | FormData) => Promise<boolean>;
+  busy: boolean;
+  reload: () => void;
+}) {
+  const [tab, setTab] = useState<Tab>('overview');
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const analysis = claim.analysis;
+  const activeActions = (claim.actions ?? []).filter((a: any) => a.status === 'active' || a.status === 'proposed').length;
+
+  return (
+    <div className="flex min-h-0 flex-1">
+      <div className="mx-auto w-full max-w-3xl p-5">
+        <Link href="/claims" className="text-xs underline">← My claims</Link>
+        <div className="mt-2 flex items-start justify-between gap-2">
+          <div>
+            <h1 className="text-xl font-bold">{claim.contact.name} · {claim.claimNumber || 'Claim'}</h1>
+            <p className="text-xs text-muted-foreground">
+              {claim.status?.replace(/_/g, ' ')}
+              {claim.claimAmount != null && ` · claimed ${claim.claimAmount}`}
+              {claim.settlementAmount != null && ` · settled ${claim.settlementAmount}`}
+              {activeActions > 0 && ` · ${activeActions} open action${activeActions === 1 ? '' : 's'}`}
+            </p>
+          </div>
+          <button className="flex items-center gap-1 rounded-full border border-card-border px-3 py-1.5 text-xs" onClick={() => setCopilotOpen(!copilotOpen)}>
+            <Sparkles className="h-3.5 w-3.5" /> Copilot
+          </button>
+        </div>
+        <button className="mt-1 text-xs underline" onClick={() => send('/archive', 'POST', { archived: !claim.archivedAt })}>{claim.archivedAt ? 'Restore claim' : 'Archive claim'}</button>
+        {claim.archivedAt && <button className="ml-3 text-xs underline" onClick={async () => window.confirm('Permanently delete this claim, its documents and timeline?') && (await apiFetch(`${API_BASE_URL}/claims/${claim.id}`, { method: 'DELETE' })).ok && window.history.back()}>Delete permanently</button>}
+
+        <nav className="mt-4 flex gap-1 overflow-x-auto border-b border-card-border">
+          {TABS.map((t) => (
+            <button
+              key={t}
+              onClick={() => setTab(t)}
+              className={`whitespace-nowrap px-3 py-2 text-sm capitalize ${tab === t ? 'border-b-2 border-foreground font-semibold' : 'text-muted-foreground'}`}
+            >
+              {t}
+              {t === 'actions' && activeActions > 0 && <span className="ml-1 rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground">{activeActions}</span>}
+              {t === 'evidence' && (claim.evidenceRequirements ?? []).some((e: any) => e.status === 'missing' || e.status === 'requested') && <span className="ml-1 rounded-full bg-amber-500 px-1.5 text-[10px] text-white">!</span>}
+            </button>
+          ))}
+        </nav>
+
+        <div className="mt-4">
+          {tab === 'overview' && <OverviewTab claim={claim} analysis={analysis} send={send} busy={busy} />}
+          {tab === 'evidence' && <EvidenceTab claim={claim} analysis={analysis} reload={reload} />}
+          {tab === 'policy' && <PolicyTab claim={claim} />}
+          {tab === 'actions' && <ActionsTab claim={claim} reload={reload} />}
+          {tab === 'parties' && <PartiesTab claim={claim} reload={reload} />}
+          {tab === 'disputes' && <DisputesTab claim={claim} reload={reload} send={send} busy={busy} />}
+        </div>
+      </div>
+      <ClaimCopilotPanel claimId={claim.id} open={copilotOpen} onClose={() => setCopilotOpen(false)} />
+    </div>
+  );
+}

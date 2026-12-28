@@ -10,6 +10,18 @@ import { checkUpload, MAX_FILE_BYTES, MAX_FILES_PER_CONTACT } from "../services/
 import { recordCallStatus } from "../services/callStatus";
 import { EDITABLE_FIELDS, STATUSES } from "../services/claimRecord";
 import { LANGUAGES, verifySources, CLAIM_PROMPT, READABLE_MIME, parseClaimAnalysis } from "../services/claimmate";
+import { processDocumentFile } from "../services/documents/documentAnalyzer";
+import { persistExtractedFacts, type FilePages } from "../services/documents/factExtractor";
+import { persistPolicyClauses } from "../services/documents/policyClauseExtractor";
+import { generateEvidenceRequirements } from "../services/documents/evidenceGenerator";
+import type { ExtractedPage } from "../services/documents/documentExtractor";
+import claimActionsRouter from "./claimActions";
+import claimPartiesRouter from "./claimParties";
+import claimDisputesRouter from "./claimDisputes";
+import claimCopilotRouter from "./claimCopilot";
+import { resolveCallTarget } from "../services/parties/partyResolution";
+import { extractProposedActions } from "../services/actions/actionExtractor";
+import { proposeClaimAction } from "../services/actions/actionService";
 
 // Mounted at /claims (individual accounts only). Every /:claimId route checks ownership.
 const router: IRouter = Router();
@@ -52,13 +64,28 @@ router.get("/", asyncHandler(async (req, res) => {
 
 router.post("/", asyncHandler(async (req, res) => {
   const contact = await prisma.account.findFirst({
-    where: { id: String(req.body?.contactId), ownerId: req.userId!, isService: true }, select: { id: true },
+    where: { id: String(req.body?.contactId), ownerId: req.userId!, isService: true },
+    select: { id: true, name: true, business: true },
   });
   if (!contact) { res.status(404).json({ error: "Insurer contact not found" }); return; }
   const { data, error } = details(req.body);
   if (error) { res.status(400).json({ error }); return; }
   const claim = await prisma.claim.create({
-    data: { ...data, contactId: contact.id, ownerId: req.userId!, events: { create: { type: "created", summary: "Claim created" } } },
+    data: {
+      ...data,
+      contactId: contact.id,
+      ownerId: req.userId!,
+      events: { create: { type: "created", summary: "Claim created" } },
+      parties: {
+        create: {
+          role: "insurer",
+          name: contact.business ?? contact.name ?? "Insurance company",
+          organization: contact.business ?? null,
+          contactId: contact.id,
+          communicationAllowed: true,
+        },
+      },
+    },
   });
   res.status(201).json({ id: claim.id });
 }, "Failed to create claim"));
@@ -70,6 +97,11 @@ router.use("/:claimId", asyncHandler(async (req, res, next) => {
   next();
 }, "Failed to load claim"));
 
+router.use("/:claimId/actions", claimActionsRouter);
+router.use("/:claimId/parties", claimPartiesRouter);
+router.use("/:claimId/disputes", claimDisputesRouter);
+router.use("/:claimId/copilot", claimCopilotRouter);
+
 router.get("/:claimId", asyncHandler(async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.json(await prisma.claim.findUnique({
@@ -77,7 +109,13 @@ router.get("/:claimId", asyncHandler(async (_req, res) => {
     include: {
       contact: { select: { name: true } },
       events: { orderBy: { createdAt: "desc" }, take: 50 },
-      files: { select: { id: true, filename: true }, orderBy: { createdAt: "desc" } },
+      files: { select: { id: true, filename: true, documentType: true, processingStatus: true, pageCount: true }, orderBy: { createdAt: "desc" } },
+      policy: { select: { id: true, policyNumber: true, policyType: true, status: true, effectiveFrom: true, effectiveTo: true, sumInsured: true, currency: true, insurerContact: { select: { name: true, business: true } }, clauses: { orderBy: { createdAt: "desc" }, take: 50, select: { id: true, clauseNumber: true, title: true, clauseText: true, pageNumber: true } } } },
+      parties: { orderBy: [{ role: "asc" }, { createdAt: "asc" }] },
+      actions: { orderBy: [{ status: "asc" }, { dueAt: "asc" }], include: { responsibleParty: { select: { id: true, role: true, name: true } } } },
+      evidenceRequirements: { orderBy: { createdAt: "asc" } },
+      extractedFacts: { orderBy: { createdAt: "desc" }, take: 100 },
+      disputes: { orderBy: { createdAt: "desc" }, include: { _count: { select: { lineItems: true, appeals: true } } } },
       calls: {
         orderBy: { createdAt: "desc" }, take: 5,
         select: { id: true, status: true, createdAt: true, providerSid: true, messages: { orderBy: { createdAt: "asc" }, select: { id: true, role: true, content: true } } },
@@ -188,6 +226,31 @@ router.post("/:claimId/analyze", limit("analyze", 10), asyncHandler(async (req, 
   }
   if (used.length === 0) { res.status(400).json({ error: "Upload a PDF, Word (.docx), image, TXT or CSV first" }); return; }
 
+  // Stage 1: extract page-level text and persist DocumentPage rows + file metadata.
+  const processed: { fileId: string; filename: string; pages: ExtractedPage[] }[] = [];
+  const extractionFailures: string[] = [];
+  for (const f of used) {
+    try {
+      const p = await processDocumentFile({ id: f.id, filename: f.filename, mimeType: f.mimeType, data: new Uint8Array(f.data) });
+      processed.push({
+        fileId: f.id,
+        filename: f.filename,
+        pages: p.extraction.pages.map((pg) => ({
+          pageNumber: pg.pageNumber,
+          text: pg.text,
+          method: pg.method,
+          confidence: pg.confidence,
+        })),
+      });
+      if (p.extraction.status === "failed") extractionFailures.push(f.filename);
+    } catch (err) {
+      extractionFailures.push(f.filename);
+      logger.error({ err, fileId: f.id }, "document extraction failed");
+      await prisma.contactFile.update({ where: { id: f.id }, data: { processingStatus: "failed" } }).catch(() => {});
+    }
+  }
+  const filePages: FilePages[] = processed.map((p) => ({ fileId: p.fileId, filename: p.filename, pages: p.pages }));
+
   const result = await new GoogleGenAI({ apiKey }).models.generateContent({
     model: process.env.GEMINI_ANALYSIS_MODEL ?? "gemini-flash-latest",
     contents: [{
@@ -214,20 +277,64 @@ router.post("/:claimId/analyze", limit("analyze", 10), asyncHandler(async (req, 
   const analysis = {
     ...fresh,
     skipped,
+    extractionFailures,
     appealDraftAi: fresh.appealDraft ?? null,
     appealDraft: prev.appealDraftEdited ? prev.appealDraft ?? null : fresh.appealDraft ?? null,
     appealDraftEdited: prev.appealDraftEdited === true,
   };
+
+  // Link the claim to a reusable InsurancePolicy when a policy number is known.
+  let policyId = claim.policyId;
+  const policyNumber = typeof claim.policyNumber === "string" ? claim.policyNumber.trim() : "";
+  if (!policyId && policyNumber) {
+    const policy = await prisma.insurancePolicy.findFirst({
+      where: { ownerId: req.userId!, insurerContactId: claim.contactId, policyNumber },
+    }) ?? await prisma.insurancePolicy.create({
+      data: {
+        ownerId: req.userId!,
+        insurerContactId: claim.contactId,
+        policyNumber,
+        policyholderName: claim.policyholder ?? null,
+        status: "active",
+      },
+    }).catch(() => null);
+    if (policy) {
+      policyId = policy.id;
+      await prisma.claim.update({ where: { id: claim.id }, data: { policyId } });
+    }
+  }
+
+  // Persist structured intelligence: verified facts, policy clauses, evidence checklist.
+  // AI candidates stay unverified unless their quote matches extracted page text exactly.
+  await prisma.extractedFact.deleteMany({ where: { claimId: claim.id } });
+  const factsResult = await persistExtractedFacts({ claimId: claim.id, analysis: fresh, files: filePages });
+  const clausesResult = await persistPolicyClauses({ claimId: claim.id, policyId, analysis: fresh, files: filePages });
+  // Refresh only untouched AI-proposed requirements; keep anything the user acted on.
+  await prisma.claimEvidenceRequirement.deleteMany({
+    where: { claimId: claim.id, source: "ai_proposed", status: "missing" },
+  });
+  const evidenceCreated = await generateEvidenceRequirements({ claimId: claim.id, missingDocuments: fresh.missingDocuments });
+
+  // Propose resolution actions from the analysis; AI proposals require approval and dedupe on re-runs.
+  let actionsProposed = 0;
+  for (const proposal of extractProposedActions(fresh)) {
+    const { created } = await proposeClaimAction({ ...proposal, claimId: claim.id, sourceType: "document" });
+    if (created) actionsProposed++;
+  }
 
   await prisma.claim.update({
     where: { id: claim.id },
     data: {
       analysis: analysis as object,
       claimAmount: claim.claimAmount ?? analysis.claimedAmount,
-      events: { create: { type: "analysis", summary: "Documents analysed", data: { source: "document analysis", files: used.map((f) => f.filename) } } },
+      events: { create: { type: "analysis", summary: "Documents analysed", data: {
+        source: "document analysis",
+        files: used.map((f) => f.filename),
+        facts: factsResult, clauses: clausesResult, evidenceCreated, actionsProposed, extractionFailures,
+      } } },
     },
   });
-  res.json({ analysis, skipped });
+  res.json({ analysis, skipped, extractionFailures, facts: factsResult, clauses: clausesResult, evidenceCreated, actionsProposed });
 }, "Failed to analyze claim"));
 
 /** Save the policyholder's edits to the appeal draft, or revert to the AI draft. */
@@ -256,14 +363,25 @@ router.put("/:claimId/appeal", asyncHandler(async (req, res) => {
 
 router.post("/:claimId/calls", limit("call", 5), asyncHandler(async (req, res) => {
   const claim = res.locals.claim;
-  const to = normalizePhone(req.body?.phone);
-  if (!to) { res.status(400).json({ error: "Enter the number as +countrycode, e.g. +14155550123" }); return; }
   const ivr = String(req.body?.ivr ?? "").trim();
   if (!/^[0-9*#w]{0,64}$/.test(ivr)) { res.status(400).json({ error: "Menu keys may use 0-9, *, # and w (half-second pause)" }); return; }
   const language = Object.hasOwn(LANGUAGES, req.body?.language) ? String(req.body.language) : undefined;
   if (claim.archivedAt) { res.status(409).json({ error: "Restore the claim first" }); return; }
+
+  // Optional claim party: resolve and validate the dial target through the party record.
+  let to = normalizePhone(req.body?.phone);
+  let contactId = claim.contactId;
+  let claimPartyId: string | undefined;
+  if (req.body?.claimPartyId) {
+    const resolved = await resolveCallTarget(claim.id, req.userId!, String(req.body.claimPartyId));
+    if (resolved.error) { res.status(resolved.status ?? 400).json({ error: resolved.error }); return; }
+    claimPartyId = resolved.target!.partyId;
+    contactId = resolved.target!.contactId;
+    to = to ?? resolved.target!.phone;
+  }
+  if (!to) { res.status(400).json({ error: "Enter the number as +countrycode, e.g. +14155550123" }); return; }
   try {
-    const sid = await dialContact(req.userId!, claim.contactId, to, claim.id, { ivr, language });
+    const sid = await dialContact(req.userId!, contactId, to, claim.id, { ivr, language, partyId: claimPartyId });
     await recordCallStatus(claim.id, sid, "queued").catch((err) => logger.error({ err, sid }, "call placed but not recorded"));
     res.json({ sid });
   } catch (err) {

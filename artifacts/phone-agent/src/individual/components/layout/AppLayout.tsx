@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ArrowUpRight, CircleHelp, FileText, LogOut, Phone as PhoneIcon, ShieldCheck, Users } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, FileText, LogOut, Phone as PhoneIcon, ShieldCheck, Umbrella, Users } from 'lucide-react';
 import { Link, useLocation } from 'wouter';
 import { IconButton } from '@/components/shared/IconButton';
 import { Preferences } from './Preferences';
@@ -9,6 +9,7 @@ const navItems = [
   { path: '/claims', label: 'Claims', icon: <Users size={16} />, testId: 'nav-claims' },
   { path: '/calls', label: 'Calls', icon: <PhoneIcon size={16} />, testId: 'nav-calls' },
   { path: '/contacts', label: 'Insurers', icon: <Users size={16} />, testId: 'nav-contacts' },
+  { path: '/policies', label: 'Policies', icon: <Umbrella size={16} />, testId: 'nav-policies' },
 ] as const;
 
 export function AppLayout({

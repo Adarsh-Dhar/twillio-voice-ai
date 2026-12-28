@@ -5,6 +5,8 @@ import { ClaimDetailPage } from '@/individual/pages/ClaimDetailPage';
 import { ClaimsPage } from '@/individual/pages/ClaimsPage';
 import { ContactsPage } from '@/individual/pages/ContactsPage';
 import { ContactDetailPage } from '@/individual/pages/ContactDetailPage';
+import { PoliciesPage } from '@/individual/pages/PoliciesPage';
+import { PolicyDetailPage } from '@/individual/pages/PolicyDetailPage';
 import { IncomingCallModal } from '@/individual/components/IncomingCallModal';
 import { LiveQuestionModal } from '@/individual/components/LiveQuestionModal';
 import { CallObserverWidget } from '@/individual/components/CallObserverWidget';
@@ -93,6 +95,8 @@ export default function IndividualApp() {
         <Route path="/calls"    component={CallsPage} />
         <Route path="/contacts" component={ContactsPage} />
         <Route path="/contacts/:id" component={ContactDetailPage} />
+        <Route path="/policies" component={PoliciesPage} />
+        <Route path="/policies/:policyId" component={PolicyDetailPage} />
         <Route path="/"         component={() => <Redirect to="/claims" />} />
       </Switch>
 

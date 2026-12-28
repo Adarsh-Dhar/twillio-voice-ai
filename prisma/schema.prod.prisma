@@ -69,6 +69,11 @@ model Account {
   queries                   Query[]
   relationshipsAsBusiness   Relationship[]     @relation("RelBusiness")
   relationshipsAsIndividual Relationship[]     @relation("RelIndividual")
+  ownedPolicies             InsurancePolicy[]  @relation("PolicyOwner")
+  insurerPolicies           InsurancePolicy[]  @relation("PolicyInsurer")
+  claimPartyContacts        ClaimParty[]       @relation("ClaimPartyContact")
+  copilotConversations      ClaimCopilotConversation[]
+  notificationOutbox        NotificationOutbox[]
 
   @@index([ownerId])
   @@index([ownerId, isService])
@@ -232,8 +237,10 @@ model QuerySourceMessage {
 }
 
 model Call {
-  claimId String?
-  claim   Claim?  @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  claimId      String?
+  claim        Claim?      @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  claimPartyId String?
+  claimParty   ClaimParty? @relation(fields: [claimPartyId], references: [id], onDelete: SetNull)
   id                String       @id @default(cuid())
   status            String       @default("initiated")
   direction         String       @default("outbound")
@@ -271,6 +278,7 @@ model Call {
   contact           Account      @relation(fields: [contactId], references: [id], onDelete: Cascade)
   conversation      Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   messages          Message[]
+  sourcedActions    ClaimAction[] @relation("ActionSourceCall")
 
   @@index([conversationId])
   @@index([contactId])
@@ -440,20 +448,34 @@ model LiveQuery {
 }
 
 model ContactFile {
-  claimId String?
-  claim   Claim?  @relation(fields: [claimId], references: [id], onDelete: SetNull)
-  id        String   @id @default(cuid())
-  ownerId   String
-  contactId String
-  filename  String
-  mimeType  String
-  size      Int
-  data      Bytes
-  createdAt DateTime @default(now())
-  owner     Account  @relation("ContactFileOwner", fields: [ownerId], references: [id], onDelete: Cascade)
-  contact   Account  @relation("ContactFileContact", fields: [contactId], references: [id], onDelete: Cascade)
+  claimId           String?
+  claim             Claim?            @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  policyId          String?
+  policy            InsurancePolicy?  @relation("PolicyFiles", fields: [policyId], references: [id], onDelete: SetNull)
+  id                String            @id @default(cuid())
+  ownerId           String
+  contactId         String
+  filename          String
+  mimeType          String
+  size              Int
+  data              Bytes
+  documentType      String?
+  processingStatus  String            @default("uploaded")
+  fileHash          String?
+  pageCount         Int?
+  createdAt         DateTime          @default(now())
+  owner             Account           @relation("ContactFileOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  contact           Account           @relation("ContactFileContact", fields: [contactId], references: [id], onDelete: Cascade)
+  pages             DocumentPage[]
+  facts             ExtractedFact[]
+  policyClauses     PolicyClause[]
+  actionSources     ClaimAction[]     @relation("ActionSourceFile")
+  evidenceSources   ClaimEvidenceRequirement[] @relation("EvidenceSourceFile")
+  disputeSources    ClaimDispute[]    @relation("DisputeSourceDocument")
+  settlementSources SettlementLineItem[]
 
   @@index([ownerId, contactId])
+  @@index([policyId])
 }
 
 model Claim {
@@ -475,15 +497,26 @@ model Claim {
   missingDocuments String?
   archivedAt       DateTime?
   analysis         Json?
+  policyId         String?
   createdAt        DateTime     @default(now())
   updatedAt        DateTime     @updatedAt
   contact          Account      @relation("ClaimContact", fields: [contactId], references: [id], onDelete: Cascade)
+  policy           InsurancePolicy? @relation(fields: [policyId], references: [id], onDelete: SetNull)
   events           ClaimEvent[]
   files            ContactFile[]
   calls            Call[]
+  parties          ClaimParty[]
+  actions          ClaimAction[]
+  evidenceRequirements ClaimEvidenceRequirement[]
+  extractedFacts   ExtractedFact[]
+  disputes         ClaimDispute[]
+  copilotConversations ClaimCopilotConversation[]
+  notifications    NotificationOutbox[]
+  appealDrafts     AppealDraft[]
 
   @@index([contactId])
   @@index([ownerId])
+  @@index([policyId])
 }
 
 model ClaimEvent {
@@ -497,4 +530,344 @@ model ClaimEvent {
   data        Json?
   createdAt   DateTime @default(now())
   claim       Claim    @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  sourcedActions ClaimAction[] @relation("ActionSourceEvent")
+}
+
+model InsurancePolicy {
+  id               String   @id @default(cuid())
+  ownerId          String
+  insurerContactId String
+
+  policyNumber     String?
+  policyType       String?
+  policyholderName String?
+
+  effectiveFrom    DateTime?
+  effectiveTo      DateTime?
+
+  sumInsured       Decimal? @db.Decimal(14, 2)
+  currency         String   @default("INR")
+  status           String   @default("active")
+
+  coverageSummary  Json?
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  owner          Account        @relation("PolicyOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  insurerContact Account        @relation("PolicyInsurer", fields: [insurerContactId], references: [id], onDelete: Restrict)
+  claims         Claim[]
+  documents      ContactFile[]  @relation("PolicyFiles")
+  clauses        PolicyClause[]
+
+  @@unique([ownerId, insurerContactId, policyNumber])
+  @@index([ownerId])
+}
+
+model PolicyClause {
+  id                 String   @id @default(cuid())
+  policyId           String
+  sourceFileId       String?
+
+  clauseNumber       String?
+  title              String?
+  clauseText         String   @db.Text
+  aiSummary          String?  @db.Text
+  pageNumber         Int?
+  sourceQuote        String?  @db.Text
+  verificationStatus String   @default("unverified")
+
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  policy     InsurancePolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  sourceFile ContactFile?     @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
+  disputes   ClaimDispute[]
+
+  @@index([policyId])
+  @@index([sourceFileId])
+}
+
+model DocumentPage {
+  id               String   @id @default(cuid())
+  fileId           String
+  pageNumber       Int
+
+  textContent      String   @db.Text
+  extractionMethod String
+  confidence       Float?
+
+  createdAt        DateTime @default(now())
+
+  file ContactFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@unique([fileId, pageNumber])
+}
+
+model ExtractedFact {
+  id                 String   @id @default(cuid())
+  claimId            String
+  fileId             String
+
+  factKey            String
+  value              Json
+  normalizedValue    String?
+
+  sourcePage         Int?
+  sourceQuote        String?
+
+  confidence         Float?
+  verificationStatus String   @default("unverified")
+
+  verifiedBy         String?
+  verifiedAt         DateTime?
+
+  createdAt          DateTime @default(now())
+
+  claim Claim       @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  file  ContactFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([claimId, factKey])
+  @@index([fileId])
+}
+
+model ClaimParty {
+  id          String  @id @default(cuid())
+  claimId     String
+
+  role        String
+  name        String
+  organization String?
+
+  contactId   String?
+  phone       String?
+  email       String?
+
+  communicationAllowed Boolean @default(false)
+  notes       String?
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  claim Claim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+
+  contact Account? @relation("ClaimPartyContact", fields: [contactId], references: [id], onDelete: SetNull)
+
+  actions              ClaimAction[]                @relation("ActionResponsibleParty")
+  evidenceRequirements ClaimEvidenceRequirement[]   @relation("EvidenceResponsibleParty")
+  calls                Call[]
+
+  @@index([claimId, role])
+}
+
+model ClaimAction {
+  id          String  @id @default(cuid())
+  claimId     String
+
+  category    String
+  title       String
+  description String?
+
+  status      String  @default("proposed")
+
+  responsiblePartyId String?
+
+  dueAt       DateTime?
+  nextReminderAt DateTime?
+
+  requiresApproval Boolean @default(true)
+  approvedAt  DateTime?
+  approvedBy  String?
+
+  completedAt DateTime?
+  reminderEnabled Boolean @default(true)
+  reminderCount Int @default(0)
+
+  sourceEventId String?
+  sourceCallId  String?
+  sourceFileId  String?
+
+  dedupeKey   String? @unique
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  claim Claim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+
+  responsibleParty ClaimParty? @relation("ActionResponsibleParty", fields: [responsiblePartyId], references: [id], onDelete: SetNull)
+
+  sourceEvent ClaimEvent? @relation("ActionSourceEvent", fields: [sourceEventId], references: [id], onDelete: SetNull)
+  sourceCall  Call?       @relation("ActionSourceCall", fields: [sourceCallId], references: [id], onDelete: SetNull)
+  sourceFile  ContactFile? @relation("ActionSourceFile", fields: [sourceFileId], references: [id], onDelete: SetNull)
+
+  notifications NotificationOutbox[]
+
+  @@index([claimId, status, dueAt])
+  @@index([status, nextReminderAt])
+}
+
+model ClaimEvidenceRequirement {
+  id          String  @id @default(cuid())
+  claimId     String
+
+  code        String
+  title       String
+  description String?
+
+  status      String  @default("missing")
+
+  responsiblePartyId String?
+  sourceFileId String?
+
+  dueAt       DateTime?
+  verifiedAt  DateTime?
+  verifiedBy  String?
+
+  source      String  @default("ai_proposed")
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  claim Claim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+
+  responsibleParty ClaimParty? @relation("EvidenceResponsibleParty", fields: [responsiblePartyId], references: [id], onDelete: SetNull)
+  sourceFile       ContactFile? @relation("EvidenceSourceFile", fields: [sourceFileId], references: [id], onDelete: SetNull)
+
+  @@index([claimId, status])
+}
+
+model ClaimDispute {
+  id          String  @id @default(cuid())
+  claimId     String
+
+  type        String
+  status      String  @default("open")
+  insurerReason String? @db.Text
+
+  policyClauseId   String?
+  sourceDocumentId String?
+
+  claimedAmount   Decimal? @db.Decimal(14, 2)
+  offeredAmount   Decimal? @db.Decimal(14, 2)
+  disputedAmount  Decimal? @db.Decimal(14, 2)
+  currency        String   @default("INR")
+
+  deadlineAt  DateTime?
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  claim          Claim             @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  policyClause   PolicyClause?     @relation(fields: [policyClauseId], references: [id], onDelete: SetNull)
+  sourceDocument ContactFile?      @relation("DisputeSourceDocument", fields: [sourceDocumentId], references: [id], onDelete: SetNull)
+
+  lineItems SettlementLineItem[]
+  appeals   AppealDraft[]
+
+  @@index([claimId, status])
+}
+
+model SettlementLineItem {
+  id          String  @id @default(cuid())
+  disputeId   String
+
+  description String
+  quantity    Decimal? @db.Decimal(12, 2)
+
+  claimedAmount  Decimal @db.Decimal(14, 2)
+  approvedAmount Decimal @db.Decimal(14, 2)
+  deductionReason String?
+
+  sourceFileId String?
+  sourcePage   Int?
+  verificationStatus String @default("unverified")
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  dispute   ClaimDispute @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  sourceFile ContactFile? @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
+
+  @@index([disputeId])
+}
+
+model AppealDraft {
+  id          String  @id @default(cuid())
+  claimId     String
+  disputeId   String?
+
+  version     Int
+  content     String  @db.Text
+  createdBy   String  @default("user")
+  sourceReferences Json?
+  status      String  @default("draft")
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  claim   Claim        @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  dispute ClaimDispute? @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+
+  @@index([claimId])
+  @@index([disputeId])
+}
+
+model ClaimCopilotConversation {
+  id        String   @id @default(cuid())
+  ownerId   String
+  claimId   String
+  title     String?
+  status    String   @default("active")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  owner   Account                @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  claim   Claim                  @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  messages ClaimCopilotMessage[]
+
+  @@index([ownerId, claimId])
+}
+
+model ClaimCopilotMessage {
+  id             String   @id @default(cuid())
+  conversationId String
+
+  role           String
+  content        String   @db.Text
+  citations      Json?
+  toolName       String?
+
+  createdAt      DateTime @default(now())
+
+  conversation ClaimCopilotConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+model NotificationOutbox {
+  id          String   @id @default(cuid())
+  ownerId     String
+  claimId     String?
+  actionId    String?
+
+  dedupeKey   String   @unique
+  kind        String
+  payload     Json
+
+  status      String   @default("pending")
+  attempts    Int      @default(0)
+  availableAt DateTime @default(now())
+  sentAt      DateTime?
+  readAt      DateTime?
+  lastError   String?
+
+  createdAt   DateTime @default(now())
+
+  owner Account      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  claim Claim?       @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  action ClaimAction? @relation(fields: [actionId], references: [id], onDelete: SetNull)
+
+  @@index([status, availableAt])
+  @@index([ownerId])
 }

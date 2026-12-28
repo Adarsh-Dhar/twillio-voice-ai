@@ -14,7 +14,7 @@ import { handoffToolResponse } from "./handoff";
 // Signed rather than stored, so any server instance can accept the stream. Deliberately has no
 // `userId` claim and a separate audience, so it can never pass as a login token.
 const AUDIENCE = "twilio-stream";
-type Token = { uid: string; cid: string; clm?: string; to?: string; sid?: string; lang?: string };
+type Token = { uid: string; cid: string; clm?: string; pty?: string; to?: string; sid?: string; lang?: string };
 const readToken = (token: string): Token | null => {
   try { return jwt.verify(token, process.env.JWT_SECRET!, { audience: AUDIENCE }) as Token; }
   catch { return null; }
@@ -42,7 +42,7 @@ export function consentReply(token: string, digits: unknown, sid: unknown): stri
   const call = readToken(token);
   if (!call || digits !== "1") return "<Response><Say>Understood. Nothing was transcribed. Goodbye.</Say><Hangup/></Response>";
   const url = `${publicBase().replace(/^http/, "ws")}/media/twilio`;
-  const stream = sign({ uid: call.uid, cid: call.cid, clm: call.clm, to: call.to, lang: call.lang, sid }, "15m");
+  const stream = sign({ uid: call.uid, cid: call.cid, clm: call.clm, pty: call.pty, to: call.to, lang: call.lang, sid }, "15m");
   return `<Response><Connect><Stream url="${url}"><Parameter name="token" value="${stream}"/></Stream></Connect></Response>`;
 }
 
@@ -58,14 +58,14 @@ export function validTwilioSignature(path: string, body: Record<string, unknown>
   return expected.length === given.length && timingSafeEqual(expected, given);
 }
 
-export async function dialContact(userId: string, contactId: string, to: string, claimId?: string, opts: { ivr?: string; language?: string } = {}): Promise<string> {
+export async function dialContact(userId: string, contactId: string, to: string, claimId?: string, opts: { ivr?: string; language?: string; partyId?: string } = {}): Promise<string> {
   const { TWILIO_ACCOUNT_SID: sid, TWILIO_AUTH_TOKEN: auth, TWILIO_FROM_NUMBER: from, PUBLIC_BASE_URL: base } = process.env;
   if (!sid || !auth || !from || !base) throw new Error("Twilio is not configured (see .env.example)");
   // Only approved numbers can be dialled, so a signed-up stranger cannot spend your Twilio balance.
   const allowed = (process.env.TWILIO_ALLOWED_NUMBERS ?? "").split(",").map(normalizePhone);
   if (!allowed.includes(to)) throw new Error("Number is not in TWILIO_ALLOWED_NUMBERS");
 
-  const token = sign({ uid: userId, cid: contactId, clm: claimId, to, lang: opts.language }, "2h");
+  const token = sign({ uid: userId, cid: contactId, clm: claimId, pty: opts.partyId, to, lang: opts.language }, "2h");
   const params = new URLSearchParams({
     To: to, From: from, Twiml: consentTwiml(token, opts.ivr, opts.language), TimeLimit: "600",
     StatusCallback: `${publicBase()}/api/twilio/status?token=${token}`,
@@ -146,6 +146,7 @@ export function createTwilioStream(browserWss: WebSocketServer): WebSocketServer
           from: process.env.TWILIO_FROM_NUMBER,
           to: call.to,
           claimId: call.clm,
+          claimPartyId: call.pty,
           language: call.lang,
           pressKeys: (digits: string) => toTwilio({ event: "media", media: { payload: pcm16ToTwilioPayload(dtmfTones(digits), 8000, 8000) } }),
           transfer: async () => handoffToolResponse((await transferToOwner(callSid)) ? "owner_joined" : "owner_unavailable"),

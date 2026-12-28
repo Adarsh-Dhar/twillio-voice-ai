@@ -189,11 +189,22 @@ export function createBrowserVoiceStream(): WebSocketServer {
             const claims = await prisma.claim.findMany({ where: { contactId: contact.id, ownerId: authUserId, id: claimId }, take: 2 });
             const claim = claims.length === 1 ? claims[0] : null;
 
+            // A signed party id is only honoured when it belongs to the resolved claim.
+            const partyIdRaw = (req as any).phone?.claimPartyId;
+            const claimPartyId =
+              typeof partyIdRaw === "string" && claim
+                ? (await prisma.claimParty.findFirst({
+                    where: { id: partyIdRaw, claimId: claim.id },
+                    select: { id: true },
+                  }))?.id ?? null
+                : null;
+
             const startedAt = new Date();
             const tz = user.timezone ?? process.env.DEFAULT_TIMEZONE ?? "Asia/Kolkata";
             const call = await prisma.call.create({
               data: {
                 claimId: claim?.id ?? null,
+                claimPartyId,
                 status: "in-progress",
                 direction: "outbound",
                 conversationId: conversation.id,

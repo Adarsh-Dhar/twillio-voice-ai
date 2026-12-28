@@ -5,6 +5,7 @@ import contactsRouter from "./contacts";
 import contactFilesRouter from "./contactFiles";
 import callsRouter from "./calls";
 import claimsRouter from "./claims";
+import policiesRouter from "./policies";
 import questionsRouter from "./questions";
 import twilioRouter from "./twilioWebhooks";
 import { requireAuth } from "../lib/authMiddleware";
@@ -25,6 +26,7 @@ router.use(asyncHandler(requireAuth, "Authentication failed"));
 // All authenticated accounts are individual policyholders; contacts are
 // locally owned insurer records and never require their own login.
 router.use("/claims", requireIndividual, claimsRouter);
+router.use("/policies", requireIndividual, policiesRouter);
 router.use("/calls", requireIndividual, callsRouter);
 // Questions stay mounted: the voice agent escalates live questions to the
 // owner mid-call and LiveQuestionModal answers them through this router.

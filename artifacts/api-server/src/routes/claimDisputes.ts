@@ -1,0 +1,160 @@
+import { Router, type IRouter } from "express";
+import { prisma } from "@workspace/db-prisma";
+import { asyncHandler } from "../lib/asyncHandler";
+import {
+  listDisputes,
+  createDispute,
+  getDispute,
+  saveSettlementLineItems,
+} from "../services/disputes/disputeService";
+import { analyzeRejection } from "../services/disputes/rejectionAnalyzer";
+import { parseSettlementItems } from "../services/disputes/settlementExtractor";
+import { generateAppealDraft } from "../services/disputes/appealGenerator";
+import { createAppealDraft, listAppealDrafts, getAppealDraft, updateAppealDraft } from "../services/disputes/appealVersioning";
+
+// Mounted at /claims/:claimId/disputes — res.locals.claim is set by the parent router.
+const router: IRouter = Router({ mergeParams: true });
+
+const ownedDispute = (claimId: string, disputeId: unknown) =>
+  prisma.claimDispute.findFirst({ where: { id: String(disputeId), claimId } });
+
+router.get("/", asyncHandler(async (_req, res) => {
+  res.json(await listDisputes(res.locals.claim.id));
+}, "Failed to load disputes"));
+
+router.post("/", asyncHandler(async (req, res) => {
+  const dispute = await createDispute(res.locals.claim.id, {
+    type: String(req.body?.type ?? "other"),
+    insurerReason: typeof req.body?.insurerReason === "string" ? req.body.insurerReason : null,
+    claimedAmount: req.body?.claimedAmount != null ? String(req.body.claimedAmount) : null,
+    offeredAmount: req.body?.offeredAmount != null ? String(req.body.offeredAmount) : null,
+    currency: typeof req.body?.currency === "string" ? req.body.currency : null,
+    deadlineAt: req.body?.deadlineAt ?? null,
+    sourceDocumentId: req.body?.sourceDocumentId ?? null,
+    policyClauseId: req.body?.policyClauseId ?? null,
+  });
+  await prisma.claimEvent.create({
+    data: { claimId: res.locals.claim.id, type: "edit", summary: `Dispute recorded: ${dispute.type}`, data: { source: "user", disputeId: dispute.id } },
+  });
+  res.status(201).json(dispute);
+}, "Failed to create dispute"));
+
+// Claim-level appeal drafts must be registered before /:disputeId so "appeals" isn't taken as an id.
+router.get("/appeals", asyncHandler(async (_req, res) => {
+  res.json(await listAppealDrafts(res.locals.claim.id));
+}, "Failed to load appeals"));
+
+router.post("/appeals", asyncHandler(async (req, res) => {
+  if (typeof req.body?.content !== "string" || !req.body.content.trim()) {
+    res.status(400).json({ error: "content is required" }); return;
+  }
+  const draft = await createAppealDraft({
+    claimId: res.locals.claim.id,
+    disputeId: null,
+    content: req.body.content,
+    createdBy: "user",
+  });
+  res.status(201).json(draft);
+}, "Failed to create appeal"));
+
+router.get("/:disputeId", asyncHandler(async (req, res) => {
+  const dispute = await getDispute(res.locals.claim.id, String(req.params.disputeId));
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  res.json(dispute);
+}, "Failed to load dispute"));
+
+router.post("/:disputeId/analyze", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+
+  const claim = res.locals.claim;
+  const analysis = (claim.analysis ?? {}) as Record<string, any>;
+  const documentsText = [
+    analysis.summary ? `Summary: ${analysis.summary}` : "",
+    analysis.rejectionReason ? `Rejection: ${analysis.rejectionReason}` : "",
+    ...(Array.isArray(analysis.clauses) ? analysis.clauses : []).map((c: any) => `Clause quote: ${c?.quote ?? ""} — ${c?.meaning ?? ""}`),
+  ].filter(Boolean).join("\n").slice(0, 60_000);
+
+  await prisma.claimDispute.update({ where: { id: dispute.id }, data: { status: "analyzing" } });
+  try {
+    const result = await analyzeRejection({
+      claimSummary: `Claim ${claim.claimNumber ?? claim.id}: amount ${claim.claimAmount ?? "unknown"}, settled ${claim.settlementAmount ?? "unknown"}`,
+      rejectionReason: dispute.insurerReason ?? analysis.rejectionReason ?? null,
+      documentsText,
+    });
+    await prisma.claimDispute.update({
+      where: { id: dispute.id },
+      data: {
+        status: "open",
+        insurerReason: dispute.insurerReason ?? result.reason ?? null,
+      },
+    });
+    await prisma.claimEvent.create({
+      data: { claimId: claim.id, type: "analysis", summary: "Dispute analysed", data: { source: "ai", disputeId: dispute.id } },
+    });
+    res.json(result);
+  } catch (err) {
+    await prisma.claimDispute.update({ where: { id: dispute.id }, data: { status: "open" } });
+    throw err;
+  }
+}, "Failed to analyze dispute"));
+
+router.post("/:disputeId/confirm", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  // Confirms the dispute record (status -> resolved is user-driven; here we just acknowledge analysis).
+  await prisma.claimEvent.create({
+    data: { claimId: res.locals.claim.id, type: "edit", summary: "Dispute details confirmed", data: { source: "user", disputeId: dispute.id } },
+  });
+  res.sendStatus(204);
+}, "Failed to confirm dispute"));
+
+router.get("/:disputeId/line-items", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  res.json(await prisma.settlementLineItem.findMany({ where: { disputeId: dispute.id }, orderBy: { createdAt: "asc" } }));
+}, "Failed to load line items"));
+
+router.post("/:disputeId/line-items", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  const items = parseSettlementItems(req.body?.items ?? req.body);
+  const computation = await saveSettlementLineItems(dispute.id, res.locals.claim.id, items);
+  res.json(computation);
+}, "Failed to save line items"));
+
+router.post("/:disputeId/appeals", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  const claim = res.locals.claim;
+  const analysis = req.body?.analysis && typeof req.body.analysis === "object" ? req.body.analysis : {};
+  const draft = await generateAppealDraft({
+    claimId: claim.id,
+    disputeId: dispute.id,
+    analysis,
+    claim: {
+      claimNumber: claim.claimNumber, policyNumber: claim.policyNumber,
+      claimAmount: claim.claimAmount, settlementAmount: claim.settlementAmount,
+    },
+  });
+  res.status(201).json(draft);
+}, "Failed to generate appeal"));
+
+// Claim-level appeal drafts (no dispute) and dispute-scoped draft management.
+router.get("/:disputeId/appeals", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  res.json(await listAppealDrafts(res.locals.claim.id, dispute.id));
+}, "Failed to load appeals"));
+
+router.put("/:disputeId/appeals/:draftId", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  const draft = await getAppealDraft(String(req.params.draftId), res.locals.claim.id);
+  if (!draft || draft.disputeId !== dispute.id) { res.status(404).json({ error: "Draft not found" }); return; }
+  if (typeof req.body?.content !== "string") { res.status(400).json({ error: "content is required" }); return; }
+  const updated = await updateAppealDraft(draft.id, res.locals.claim.id, req.body.content);
+  res.json(updated);
+}, "Failed to update appeal"));
+
+export default router;

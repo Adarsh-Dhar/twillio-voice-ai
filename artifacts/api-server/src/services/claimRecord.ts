@@ -2,6 +2,7 @@
 import { GoogleGenAI } from "@google/genai";
 import { prisma } from "@workspace/db-prisma";
 import { claimFacts, type ClaimAnalysis } from "./claimmate";
+import { proposeClaimAction } from "./actions/actionService";
 
 export const DETAIL_FIELDS = ["claimNumber", "policyNumber", "policyholder", "claimType", "status", "claimAmount", "settlementAmount"] as const;
 
@@ -61,4 +62,35 @@ export async function updateClaimFromCall(callId: string): Promise<void> {
   };
   // A proposal only: the claim changes when the policyholder confirms it.
   await prisma.claimEvent.upsert({ where: { callId }, create: { ...event, callId }, update: {} });
+
+  // Structured action proposals from the call — always "proposed" until the policyholder approves.
+  const dueAt = update.nextActionDate && !Number.isNaN(new Date(update.nextActionDate).getTime())
+    ? new Date(update.nextActionDate)
+    : null;
+  const proposals = [
+    ...update.missingDocuments.slice(0, 20).map((d) => ({
+      title: `Submit: ${d}`.slice(0, 300),
+      category: "document_submission",
+      description: `Requested on call ${call.id.slice(0, 8)}`,
+    })),
+    ...(update.nextAction ? [{
+      title: update.nextAction.slice(0, 300),
+      category: "other",
+      description: [
+        update.representative ? `Representative: ${update.representative}` : null,
+        update.reference ? `Reference: ${update.reference}` : null,
+      ].filter(Boolean).join(" · ") || `From call ${call.id.slice(0, 8)}`,
+      dueAt,
+    }] : []),
+  ];
+  for (const p of proposals) {
+    await proposeClaimAction({
+      claimId: claim.id,
+      ...p,
+      sourceType: "call",
+      sourceId: call.id,
+      sourceCallId: call.id,
+      responsiblePartyId: call.claimPartyId ?? null,
+    }).catch(() => {});
+  }
 }
