@@ -15,11 +15,6 @@ export interface GoogleAuthStatus {
   expired: boolean;
 }
 
-export interface CalendarSyncResult {
-  synced: number;
-  errors: number;
-}
-
 export type CallStatus = typeof CallStatus[keyof typeof CallStatus];
 
 

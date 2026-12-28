@@ -92,37 +92,6 @@ class FixtureBuilder {
     return m;
   }
 
-  async task(overrides = {}) {
-    if (!overrides.conversationId || !overrides.contactId) {
-      throw new Error('fixtures.task: conversationId and contactId are required');
-    }
-    const t = {
-      id: overrides.id || this.generateId('cmt'),
-      conversationId: overrides.conversationId,
-      contactId: overrides.contactId,
-      title: overrides.title || 'Test task',
-      kind: overrides.kind || 'call',
-      status: overrides.status || 'open',
-      schedulerStatus: overrides.schedulerStatus || 'pending',
-      priority: overrides.priority || 'normal',
-      dueDate: overrides.dueDate || null,
-      nextAttemptAt: overrides.nextAttemptAt || null,
-      callAttempts: overrides.callAttempts || 0,
-      schedulerClaimedAt: overrides.schedulerClaimedAt || null,
-      parentTaskId: overrides.parentTaskId || null,
-      meta: overrides.meta ? JSON.stringify(overrides.meta) : null,
-    };
-    await db.query(
-      `INSERT INTO "Task"
-         (id, "conversationId", "contactId", title, kind, status, "schedulerStatus", priority, "dueDate",
-          "nextAttemptAt", "callAttempts", "schedulerClaimedAt", "parentTaskId", meta, "createdAt", "updatedAt")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now(), now())`,
-      [t.id, t.conversationId, t.contactId, t.title, t.kind, t.status, t.schedulerStatus, t.priority,
-       t.dueDate, t.nextAttemptAt, t.callAttempts, t.schedulerClaimedAt, t.parentTaskId, t.meta],
-    );
-    return t;
-  }
-
   async call(overrides = {}) {
     for (const k of ['conversationId', 'contactId', 'individualId', 'businessId']) {
       if (!overrides[k]) throw new Error(`fixtures.call: ${k} is required`);
@@ -140,16 +109,15 @@ class FixtureBuilder {
       to: overrides.to || '+15550100002',
       initiatedBy: overrides.initiatedBy || 'individual',
       placedByAgent: overrides.placedByAgent ?? false,
-      taskId: overrides.taskId || null,
       startedAt: overrides.startedAt ?? (status === 'ringing' ? null : new Date().toISOString()),
     };
     await db.query(
       `INSERT INTO "Call"
          (id, "conversationId", "contactId", "individualId", "businessId", status, direction, "from", "to",
-          "initiatedBy", "placedByAgent", "taskId", "startedAt", "createdAt", "updatedAt")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, now(), now())`,
+          "initiatedBy", "placedByAgent", "startedAt", "createdAt", "updatedAt")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, now(), now())`,
       [c.id, c.conversationId, c.contactId, c.individualId, c.businessId, c.status, c.direction, c.from, c.to,
-       c.initiatedBy, c.placedByAgent, c.taskId, c.startedAt],
+       c.initiatedBy, c.placedByAgent, c.startedAt],
     );
     return c;
   }
@@ -244,29 +212,6 @@ class FixtureBuilder {
       speaker: overrides.speaker || null,
       relationshipId: overrides.relationshipId || null,
       seq: overrides.seq || 1,
-      createdAt: overrides.createdAt || now,
-      updatedAt: overrides.updatedAt || now,
-      ...overrides,
-    };
-  }
-
-  taskSync(overrides = {}) {
-    const id = overrides.id || this.generateId('cmv');
-    const now = new Date().toISOString();
-
-    return {
-      id,
-      conversationId: overrides.conversationId || this.generateId(),
-      kind: overrides.kind || 'call',
-      title: overrides.title || 'Test task',
-      due: overrides.due || new Date(Date.now() + 86400000).toISOString(),
-      status: overrides.status || 'pending',
-      completedAt: overrides.completedAt || null,
-      cancelledAt: overrides.cancelledAt || null,
-      claimedAt: overrides.claimedAt || null,
-      claimedBy: overrides.claimedBy || null,
-      retryCount: overrides.retryCount || 0,
-      nextRetryAt: overrides.nextRetryAt || null,
       createdAt: overrides.createdAt || now,
       updatedAt: overrides.updatedAt || now,
       ...overrides,

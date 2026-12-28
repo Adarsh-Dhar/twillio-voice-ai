@@ -25,7 +25,6 @@ import type {
 } from '@tanstack/react-query';
 
 import type {
-  CalendarSyncResult,
   GetUserQuietHours200,
   GetUserTimezone200,
   GoogleAuthCallbackParams,
@@ -278,8 +277,8 @@ export const getGoogleAuthDisconnectUrl = () => {
 }
 
 /**
- * Removes Google OAuth credentials and clears task calendar links
- * @summary Disconnect Google Calendar
+ * Removes stored Google OAuth credentials
+ * @summary Disconnect Google account
  */
 export const googleAuthDisconnect = async ( options?: Parameters<typeof customFetch>[1]): Promise<GoogleAuthDisconnect200> => {
 
@@ -331,7 +330,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
     /**
- * @summary Disconnect Google Calendar
+ * @summary Disconnect Google account
  */
 export const useGoogleAuthDisconnect = <TError = ErrorType<unknown>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof googleAuthDisconnect>>, TError,void, TContext>, request?: SecondParameter<typeof customFetch>}
@@ -462,8 +461,8 @@ export const getGoogleAuthStatusUrl = () => {
 }
 
 /**
- * Returns whether Google Calendar is connected
- * @summary Google Calendar connection status
+ * Returns whether Google authentication is connected
+ * @summary Google authentication status
  */
 export const googleAuthStatus = async ( options?: Parameters<typeof customFetch>[1]): Promise<GoogleAuthStatus> => {
 
@@ -534,7 +533,7 @@ export function useGoogleAuthStatus<TData = Awaited<ReturnType<typeof googleAuth
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * @summary Google Calendar connection status
+ * @summary Google authentication status
  */
 
 export function useGoogleAuthStatus<TData = Awaited<ReturnType<typeof googleAuthStatus>>, TError = ErrorType<unknown>>(
@@ -554,81 +553,6 @@ export function useGoogleAuthStatus<TData = Awaited<ReturnType<typeof googleAuth
 
 
 
-
-export const getCalendarSyncUrl = () => {
-
-
-
-
-  return `/api/calendar/sync`
-}
-
-/**
- * Manually triggers sync from Google Calendar to tasks
- * @summary Manual calendar sync
- */
-export const calendarSync = async ( options?: Parameters<typeof customFetch>[1]): Promise<CalendarSyncResult> => {
-
-  return customFetch<CalendarSyncResult>(getCalendarSyncUrl(),
-  {
-    ...options,
-    method: 'POST'
-
-
-  }
-);}
-
-
-
-
-
-export const getCalendarSyncMutationKey = () => ['calendarSync'] as const;
-
-export const getCalendarSyncMutationOptions = <TError = ErrorType<unknown>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof calendarSync>>, TError,void, TContext>, request?: SecondParameter<typeof customFetch>}
-): UseMutationOptions<Awaited<ReturnType<typeof calendarSync>>, TError,void, TContext> => {
-
-const mutationKey = getCalendarSyncMutationKey();
-const {mutation: mutationOptions, request: requestOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, request: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof calendarSync>>, void> = () => {
-
-
-          return  calendarSync(requestOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type CalendarSyncMutationResult = NonNullable<Awaited<ReturnType<typeof calendarSync>>>
-
-    export type CalendarSyncMutationError = ErrorType<unknown>
-
-
-    /**
- * @summary Manual calendar sync
- */
-export const useCalendarSync = <TError = ErrorType<unknown>,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof calendarSync>>, TError,void, TContext>, request?: SecondParameter<typeof customFetch>}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof calendarSync>>,
-        TError,
-        void,
-        TContext
-      > => {
-      return useMutation(getCalendarSyncMutationOptions(options), queryClient);
-    }
 
 export const getGetUserTimezoneUrl = () => {
 

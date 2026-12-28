@@ -155,32 +155,6 @@ class ApiClient {
     return this.get(`/calls${qs ? `?${qs}` : ''}`);
   }
 
-  // Tasks
-  async createTask(task) {
-    return this.post('/tasks', task);
-  }
-
-  async updateTask(id, task) {
-    return this.patch(`/tasks/${id}`, task);
-  }
-
-  async completeTask(id) {
-    return this.post(`/tasks/${id}/complete`);
-  }
-
-  async cancelTask(id) {
-    return this.post(`/tasks/${id}/cancel`);
-  }
-
-  async getTask(id) {
-    return this.get(`/tasks/${id}`);
-  }
-
-  async listTasks(params = {}) {
-    const qs = new URLSearchParams(params).toString();
-    return this.get(`/tasks${qs ? `?${qs}` : ''}`);
-  }
-
   // Knowledge
   async upsertKnowledge(knowledge) {
     return this.post('/knowledge', knowledge);

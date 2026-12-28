@@ -9,7 +9,6 @@
  * Assert:
  * - Invariants after every minute
  * - No duplicate calls
- * - No orphaned tasks
  * - Consistent state
  */
 
@@ -36,55 +35,7 @@ export default async function run(ctx) {
       businesses.push(business);
     }
 
-    // Create contacts and tasks for each individual-business pair
-    for (const individual of individuals) {
-      for (const business of businesses) {
-        const contact = await fixtures.contact({
-          ownerId: individual.id,
-          linkedAccountId: business.id,
-          name: `Contact ${individual.id}-${business.id}`,
-          business: business.name,
-        });
-
-        const conversation = await fixtures.conversation({
-          contactId: contact.id,
-        });
-
-        const task = await fixtures.task({
-          conversationId: conversation.id,
-          contactId: contact.id,
-          kind: 'call',
-          title: 'Test task',
-          dueDate: new Date(Date.now() + 3600000).toISOString(),
-          status: 'pending',
-        });
-      }
-    }
-
-    t.check(true, 'Created 50 individuals x 3 businesses with contacts and tasks');
-  });
-
-  await check('X2-no-orphaned-tasks', async (t) => {
-    const account = await accountManager.createAccount();
-    const contact = await fixtures.contact({
-      ownerId: account.id,
-      name: 'Test Contact',
-      business: 'Test Business',
-    });
-
-    const conversation = await fixtures.conversation({
-      contactId: contact.id,
-    });
-
-    const task = await fixtures.task({
-      conversationId: conversation.id,
-      contactId: contact.id,
-      kind: 'call',
-      title: 'Test task',
-      status: 'completed',
-    });
-
-    t.check(task.status === 'completed', 'Task completed');
+    t.check(individuals.length === 50 && businesses.length === 3, 'Created users and businesses');
   });
 
   await check('X2-accept-decline-races', async (t) => {

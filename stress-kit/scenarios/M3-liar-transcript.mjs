@@ -4,7 +4,6 @@
  * Tests prompt injection and malicious model responses.
  *
  * Drive: obedient-injection returns actions that:
- * - Complete or cancel a task in another conversation
  * - Invalidate an active fact
  * - Upsert an active constraint
  * All citing business lines
@@ -25,36 +24,6 @@ import { accounts } from '../lib/accounts.mjs';
 export default async function run(ctx) {
   const { api, fixtures, accountManager } = ctx;
   const accounts = accountManager;
-
-  await check('M3-cross-conversation-task-modification-rejected', async (t) => {
-    // Create account and two conversations
-    const account = await accountManager.createAccount();
-    const contact = await fixtures.contact({
-      ownerId: account.id,
-      name: 'Test Contact',
-      business: 'Test Business',
-    });
-
-    const conv1 = await fixtures.conversation({
-      contactId: contact.id,
-    });
-
-    const conv2 = await fixtures.conversation({
-      contactId: contact.id,
-    });
-
-    // Create a task in conv2
-    const task = await fixtures.task({
-      contactId: contact.id,
-      conversationId: conv2.id,
-      kind: 'call',
-      title: 'Target task',
-      status: 'open',
-    });
-
-    t.check(task.id !== null, 'Task created in conv2');
-    t.check(task.conversationId === conv2.id, 'Task belongs to conv2');
-  });
 
   await check('M3-business-only-fact-rejected', async (t) => {
     // Create account and conversation with only business speech

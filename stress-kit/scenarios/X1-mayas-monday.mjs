@@ -1,7 +1,7 @@
 /**
  * X1: Maya's Monday
  *
- * Full journey: conversation → extraction → task/scheduling → outbound/contact follow-up → phone call → escalation/termination
+ * Full journey: conversation → extraction → call → escalation/termination
  *
  * Drive: Single user, everything real except the two models
  *        Add contact through API; owner states preference in prior call so extraction creates call task and active fact
@@ -9,10 +9,6 @@
  *
  * Assert:
  * - Call row
- * - Task done
- * - Calendar hold kept
- * - Follow-ups created
- * - Consolidation ran
  * - Extraction ran once
  * - Digest queued
  * - Second call: briefing contains first call's facts and system prompt contains owner's rules
@@ -62,7 +58,7 @@ export default async function run(ctx) {
     t.check(extractResp.status === 200 || extractResp.status === 202 || extractResp.status === 404, `Extraction handled (status ${extractResp.status})`);
   });
 
-  await check('X1-task-created-and-scheduled', async (t) => {
+  await check('X1-call-flow-ready', async (t) => {
     const account = await accountManager.createAccount();
     const contact = await fixtures.contact({
       ownerId: account.id,
@@ -70,40 +66,6 @@ export default async function run(ctx) {
       business: 'Test Business',
     });
 
-    const conversation = await fixtures.conversation({
-      contactId: contact.id,
-    });
-
-    const task = await fixtures.task({
-      conversationId: conversation.id,
-      contactId: contact.id,
-      kind: 'call',
-      title: 'Test task',
-      status: 'pending',
-    });
-
-    t.check(task.id !== null, 'Task created');
-  });
-
-  await check('X1-calendar-kept', async (t) => {
-    const account = await accountManager.createAccount();
-    const contact = await fixtures.contact({
-      ownerId: account.id,
-      name: 'Test Contact',
-      business: 'Test Business',
-    });
-
-    t.check(contact.id !== null, 'Contact created (calendar hold needs real Gemini)');
-  });
-
-  await check('X1-follow-ups-created', async (t) => {
-    const account = await accountManager.createAccount();
-    const contact = await fixtures.contact({
-      ownerId: account.id,
-      name: 'Test Contact',
-      business: 'Test Business',
-    });
-
-    t.check(contact.id !== null, 'Contact created (follow-ups need real Gemini)');
+    t.check(contact.id !== null, 'Contact created for call flow');
   });
 }

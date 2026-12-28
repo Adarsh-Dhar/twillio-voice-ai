@@ -147,18 +147,15 @@ model OpenLoop {
   status         String       @default("open")
   dueAt          DateTime?
   sourceCallId   String?
-  taskId         String?
   queryId        String?
   visibility     String       @default("individual_only")
   createdAt      DateTime     @default(now())
   resolvedAt     DateTime?
-  followUpTaskId String?
   lastActionAt   DateTime?
   relationship   Relationship @relation(fields: [relationshipId], references: [id], onDelete: Cascade)
 
   @@index([relationshipId, status])
   @@index([status, dueAt])
-  @@index([followUpTaskId])
 }
 
 model Message {

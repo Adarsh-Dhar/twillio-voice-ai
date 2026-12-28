@@ -10,8 +10,10 @@ servers:
 tags:
   - name: health
     description: Health operations
-  - name: calendar
-    description: Google Calendar integration operations
+  - name: auth
+    description: Authentication operations
+  - name: user
+    description: User settings operations
 paths:
   /healthz:
     get:
@@ -29,7 +31,7 @@ paths:
   /auth/google:
     get:
       operationId: googleAuthRedirect
-      tags: [calendar]
+      tags: [auth]
       summary: Redirect to Google OAuth
       description: Redirects user to Google OAuth consent screen
       responses:
@@ -37,9 +39,9 @@ paths:
           description: Redirect to Google OAuth
     delete:
       operationId: googleAuthDisconnect
-      tags: [calendar]
-      summary: Disconnect Google Calendar
-      description: Removes Google OAuth credentials and clears task calendar links
+      tags: [auth]
+      summary: Disconnect Google account
+      description: Removes stored Google OAuth credentials
       responses:
         "200":
           description: Disconnection successful
@@ -53,7 +55,7 @@ paths:
   /auth/google/callback:
     get:
       operationId: googleAuthCallback
-      tags: [calendar]
+      tags: [auth]
       summary: Google OAuth callback
       description: Handles OAuth callback from Google and stores tokens
       parameters:
@@ -68,9 +70,9 @@ paths:
   /auth/google/status:
     get:
       operationId: googleAuthStatus
-      tags: [calendar]
-      summary: Google Calendar connection status
-      description: Returns whether Google Calendar is connected
+      tags: [auth]
+      summary: Google authentication status
+      description: Returns whether Google authentication is connected
       responses:
         "200":
           description: Connection status
@@ -78,23 +80,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GoogleAuthStatus"
-  /calendar/sync:
-    post:
-      operationId: calendarSync
-      tags: [calendar]
-      summary: Manual calendar sync
-      description: Manually triggers sync from Google Calendar to tasks
-      responses:
-        "200":
-          description: Sync result
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/CalendarSyncResult"
   /user/timezone:
     get:
       operationId: getUserTimezone
-      tags: [calendar]
+      tags: [user]
       summary: Get user timezone
       description: Returns the user's timezone setting
       responses:
@@ -110,7 +99,7 @@ paths:
                     nullable: true
     patch:
       operationId: updateUserTimezone
-      tags: [calendar]
+      tags: [user]
       summary: Update user timezone
       description: Updates the user's timezone setting
       requestBody:
@@ -137,7 +126,7 @@ paths:
   /user/quiet-hours:
     get:
       operationId: getUserQuietHours
-      tags: [calendar]
+      tags: [user]
       summary: Get user quiet hours
       description: Returns the user's quiet hours setting
       responses:
@@ -160,7 +149,7 @@ paths:
                     maximum: 23
     patch:
       operationId: updateUserQuietHours
-      tags: [calendar]
+      tags: [user]
       summary: Update user quiet hours
       description: Updates the user's quiet hours setting (hours 0-23, or null to disable)
       requestBody:
@@ -212,16 +201,6 @@ components:
         - connected
         - hasAuth
         - expired
-    CalendarSyncResult:
-      type: object
-      properties:
-        synced:
-          type: number
-        errors:
-          type: number
-      required:
-        - synced
-        - errors
     Call:
       type: object
       properties:

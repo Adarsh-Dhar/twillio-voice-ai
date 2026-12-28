@@ -32,8 +32,3 @@ export async function waitForCallClosed(callId, timeoutMs = 20000) {
   }
   return row; // still open: caller's assertion fails with the real state
 }
-
-export async function taskCount(conversationId) {
-  const r = await db.query('SELECT count(*)::int AS n FROM "Task" WHERE "conversationId" = $1', [conversationId]);
-  return r.rows[0].n;
-}

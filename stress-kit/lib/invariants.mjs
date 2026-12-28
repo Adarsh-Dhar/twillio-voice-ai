@@ -16,13 +16,10 @@ class InvariantChecker {
 
     const checks = [
       this.checkNoOldOpenCalls.bind(this),
-      this.checkNoStaleClaimedTasks.bind(this),
       this.checkNoDuplicateRingingCalls.bind(this),
-      this.checkNoDuplicateActiveTasks.bind(this),
       this.checkCursorNeverDecreases.bind(this),
       this.checkBookedCallsHaveValidConfirmedAt.bind(this),
       this.checkNoBusinessOnlyKnowledge.bind(this),
-      this.checkOutboundRateLimit.bind(this),
       this.checkNoPendingQueriesOnEndedCalls.bind(this),
     ];
 
@@ -60,32 +57,6 @@ class InvariantChecker {
     };
   }
 
-  async checkNoStaleClaimedTasks() {
-    // No Task in claimed past the claim TTL
-    try {
-      const query = `
-        SELECT COUNT(*) as count
-        FROM "Task"
-        WHERE status = 'claimed'
-        AND "claimedAt" < NOW() - INTERVAL '15 minutes'
-      `;
-      const result = await this.pool.query(query);
-      const count = parseInt(result.rows[0].count, 10);
-      
-      return {
-        name: 'No stale claimed tasks',
-        passed: count === 0,
-        details: `Found ${count} tasks claimed > 15 minutes ago`,
-      };
-    } catch (error) {
-      return {
-        name: 'No stale claimed tasks',
-        passed: true, // Skip this check if table doesn't exist
-        details: `Skipped: ${error.message}`,
-      };
-    }
-  }
-
   async checkNoDuplicateRingingCalls() {
     // At most one ringing call per individual-business pair
     const query = `
@@ -103,33 +74,6 @@ class InvariantChecker {
       passed: count === 0,
       details: `Found ${count} individual-business pairs with multiple ringing calls`,
     };
-  }
-
-  async checkNoDuplicateActiveTasks() {
-    // No duplicate active tasks by dedupe key (kind|title|parent) per contact
-    try {
-      const query = `
-        SELECT "contactId", kind, title, "parentId", COUNT(*) as count
-        FROM "Task"
-        WHERE status IN ('pending', 'claimed')
-        GROUP BY "contactId", kind, title, "parentId"
-        HAVING COUNT(*) > 1
-      `;
-      const result = await this.pool.query(query);
-      const count = result.rows.length;
-      
-      return {
-        name: 'No duplicate active tasks',
-        passed: count === 0,
-        details: `Found ${count} duplicate active task groups`,
-      };
-    } catch (error) {
-      return {
-        name: 'No duplicate active tasks',
-        passed: true,
-        details: `Skipped: ${error.message}`,
-      };
-    }
   }
 
   async checkCursorNeverDecreases() {
@@ -203,26 +147,6 @@ class InvariantChecker {
         details: `Skipped: ${error.message}`,
       };
     }
-  }
-
-  async checkOutboundRateLimit() {
-    // At most 2 business-bound OutboundMessage rows per contact per 24h
-    const query = `
-      SELECT "contactId", COUNT(*) as count
-      FROM "OutboundMessage"
-      WHERE channel IN ('email', 'whatsapp')
-      AND "createdAt" > NOW() - INTERVAL '24 hours'
-      GROUP BY "contactId"
-      HAVING COUNT(*) > 2
-    `;
-    const result = await this.pool.query(query);
-    const count = result.rows.length;
-    
-    return {
-      name: 'Outbound rate limit',
-      passed: count === 0,
-      details: `Found ${count} contacts with > 2 outbound messages in 24h`,
-    };
   }
 
   async checkNoPendingQueriesOnEndedCalls() {

@@ -25,8 +25,8 @@ export const GoogleAuthRedirectResponse = zod.void()
 
 
 /**
- * Removes Google OAuth credentials and clears task calendar links
- * @summary Disconnect Google Calendar
+ * Removes stored Google OAuth credentials
+ * @summary Disconnect Google account
  */
 export const GoogleAuthDisconnectResponse = zod.object({
   "success": zod.boolean().optional()
@@ -45,23 +45,13 @@ export const GoogleAuthCallbackResponse = zod.void()
 
 
 /**
- * Returns whether Google Calendar is connected
- * @summary Google Calendar connection status
+ * Returns whether Google authentication is connected
+ * @summary Google authentication status
  */
 export const GoogleAuthStatusResponse = zod.object({
   "connected": zod.boolean(),
   "hasAuth": zod.boolean(),
   "expired": zod.boolean()
-})
-
-
-/**
- * Manually triggers sync from Google Calendar to tasks
- * @summary Manual calendar sync
- */
-export const CalendarSyncResponse = zod.object({
-  "synced": zod.number(),
-  "errors": zod.number()
 })
 
 
