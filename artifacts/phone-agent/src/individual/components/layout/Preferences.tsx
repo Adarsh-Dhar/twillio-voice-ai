@@ -2,12 +2,29 @@ import { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { Label } from '@/components/ui/label';
 import { apiFetch } from '@/lib/api/shared';
+import { usePushNotifications } from '@/hooks/usePushNotifications';
+import { useToast } from '@/hooks/use-toast';
 
 export function Preferences({ onClose }: { onClose: () => void }) {
   const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const [timezone, setTimezone] = useState<string>(browserTimezone);
   const [quietHoursStart, setQuietHoursStart] = useState<number | null>(null);
   const [quietHoursEnd, setQuietHoursEnd] = useState<number | null>(null);
+  const push = usePushNotifications();
+  const { toast } = useToast();
+
+  const togglePush = async () => {
+    if (push.subscribed) {
+      await push.disable();
+      toast({ description: 'Push notifications disabled' });
+    } else {
+      const ok = await push.enable();
+      toast({
+        variant: ok ? undefined : 'destructive',
+        description: ok ? 'Push notifications enabled' : 'Could not enable push notifications',
+      });
+    }
+  };
 
   // Load user's timezone and call preferences on mount
   useEffect(() => {
@@ -147,6 +164,31 @@ export function Preferences({ onClose }: { onClose: () => void }) {
                 />
               </div>
             </div>
+          </div>
+
+          {/* Push notifications */}
+          <div className="mt-6 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3">
+            <Label className="text-sm font-medium leading-none">
+              Notifications
+            </Label>
+            <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              {push.supported
+                ? push.subscribed
+                  ? 'Push notifications are on for this device.'
+                  : 'Get claim reminders and updates even when this tab is closed.'
+                : 'Push notifications are not supported in this browser.'}
+            </p>
+            {push.supported && (
+              <button
+                type="button"
+                data-testid="button-toggle-push"
+                disabled={push.busy}
+                onClick={togglePush}
+                className="mt-2 rounded-lg border border-[hsl(var(--border))] px-3 py-1.5 text-sm disabled:opacity-50"
+              >
+                {push.subscribed ? 'Disable push notifications' : 'Enable push notifications'}
+              </button>
+            )}
           </div>
         </div>
 

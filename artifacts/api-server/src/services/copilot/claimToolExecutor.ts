@@ -92,6 +92,7 @@ export async function executeClaimTool(
         data: ctx.policy,
         citations: ctx.policy.clauses.slice(0, 10).map((c) => ({
           type: "policy" as const, id: c.id, label: c.title ?? `Clause p.${c.page ?? "?"}`,
+          fileId: c.fileId ?? null, page: c.page ?? null,
         })),
       };
 
@@ -104,7 +105,7 @@ export async function executeClaimTool(
         data: ctx.evidence.filter((e) => ["missing", "requested", "rejected"].includes(e.status)),
         citations: ctx.evidence
           .filter((e) => ["missing", "requested", "rejected"].includes(e.status))
-          .map((e) => ({ type: "evidence" as const, id: e.id, label: e.title })),
+          .map((e) => ({ type: "evidence" as const, id: e.id, label: e.title, fileId: e.sourceFileId ?? null, page: null })),
       };
 
     case "list_claim_actions":
@@ -116,8 +117,8 @@ export async function executeClaimTool(
     case "compare_settlement": {
       const disputeId = typeof args.disputeId === "string" ? args.disputeId : null;
       const dispute = disputeId
-        ? await prisma.claimDispute.findFirst({ where: { id: disputeId, claimId }, include: { lineItems: true } })
-        : await prisma.claimDispute.findFirst({ where: { claimId }, orderBy: { createdAt: "desc" }, include: { lineItems: true } });
+        ? await prisma.claimDispute.findFirst({ where: { id: disputeId, claimId }, include: { lineItems: { where: { isCurrent: true } } } })
+        : await prisma.claimDispute.findFirst({ where: { claimId }, orderBy: { createdAt: "desc" }, include: { lineItems: { where: { isCurrent: true } } } });
       if (!dispute) return { ok: true, data: { dispute: null, note: "No dispute recorded" }, citations: [] };
       const computation = dispute.lineItems.length
         ? computeSettlement(

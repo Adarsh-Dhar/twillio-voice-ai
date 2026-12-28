@@ -12,6 +12,10 @@ if (!vapidPublicKey || !vapidPrivateKey) {
   webpush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
 }
 
+export function getVapidPublicKey(): string | null {
+  return vapidPublicKey ?? null;
+}
+
 export interface PushPayload {
   title: string;
   body: string;

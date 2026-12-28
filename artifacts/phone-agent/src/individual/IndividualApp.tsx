@@ -84,6 +84,14 @@ export default function IndividualApp() {
         title: 'ClaimMate call completed',
         description: `ClaimMate finished a call with ${event.contactName || 'an insurer'}. Outcome: ${event.outcome || 'unknown'}`,
       });
+    },
+    (event) => {
+      const p = event.payload ?? {};
+      toast({
+        title: p.title || 'ClaimMate',
+        description: p.body || event.kind.replace(/_/g, ' '),
+      });
+      window.dispatchEvent(new CustomEvent('claimmate:notification', { detail: event }));
     }
   );
 

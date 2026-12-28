@@ -7,6 +7,7 @@ import callsRouter from "./calls";
 import claimsRouter from "./claims";
 import policiesRouter from "./policies";
 import questionsRouter from "./questions";
+import notificationsRouter from "./notifications";
 import twilioRouter from "./twilioWebhooks";
 import { requireAuth } from "../lib/authMiddleware";
 import { requireIndividual } from "../lib/roles";
@@ -31,6 +32,7 @@ router.use("/calls", requireIndividual, callsRouter);
 // Questions stay mounted: the voice agent escalates live questions to the
 // owner mid-call and LiveQuestionModal answers them through this router.
 router.use("/questions", requireIndividual, questionsRouter);
+router.use("/notifications", requireIndividual, notificationsRouter);
 router.use("/contacts/:contactId/files", requireIndividual, contactFilesRouter); // before contactsRouter
 router.use("", requireIndividual, contactsRouter);
 

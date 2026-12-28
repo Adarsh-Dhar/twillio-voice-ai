@@ -19,6 +19,7 @@ import claimActionsRouter from "./claimActions";
 import claimPartiesRouter from "./claimParties";
 import claimDisputesRouter from "./claimDisputes";
 import claimCopilotRouter from "./claimCopilot";
+import claimEvidenceRouter from "./claimEvidence";
 import { resolveCallTarget } from "../services/parties/partyResolution";
 import { extractProposedActions } from "../services/actions/actionExtractor";
 import { proposeClaimAction } from "../services/actions/actionService";
@@ -101,6 +102,7 @@ router.use("/:claimId/actions", claimActionsRouter);
 router.use("/:claimId/parties", claimPartiesRouter);
 router.use("/:claimId/disputes", claimDisputesRouter);
 router.use("/:claimId/copilot", claimCopilotRouter);
+router.use("/:claimId/evidence", claimEvidenceRouter);
 
 router.get("/:claimId", asyncHandler(async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -174,7 +176,14 @@ router.delete("/:claimId", asyncHandler(async (_req, res) => {
 }, "Failed to delete claim"));
 
 router.get("/:claimId/documents/:fileId", asyncHandler(async (req, res) => {
-  const file = await prisma.contactFile.findFirst({ where: { id: String(req.params.fileId), claimId: res.locals.claim.id, ownerId: req.userId! } });
+  const claim = res.locals.claim;
+  const file = await prisma.contactFile.findFirst({
+    where: {
+      id: String(req.params.fileId),
+      ownerId: req.userId!,
+      OR: [{ claimId: claim.id }, ...(claim.policyId ? [{ policyId: claim.policyId }] : [])],
+    },
+  });
   if (!file) { res.status(404).json({ error: "File not found" }); return; }
   res.set({ "Content-Type": file.mimeType, "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.filename)}`, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store" });
   res.end(Buffer.from(file.data));
@@ -306,13 +315,10 @@ router.post("/:claimId/analyze", limit("analyze", 10), asyncHandler(async (req, 
 
   // Persist structured intelligence: verified facts, policy clauses, evidence checklist.
   // AI candidates stay unverified unless their quote matches extracted page text exactly.
-  await prisma.extractedFact.deleteMany({ where: { claimId: claim.id } });
+  // Facts/clauses/requirements upsert by stable keys — re-analysis never deletes
+  // verified facts, reviewed clauses, or requirements the user has acted on.
   const factsResult = await persistExtractedFacts({ claimId: claim.id, analysis: fresh, files: filePages });
   const clausesResult = await persistPolicyClauses({ claimId: claim.id, policyId, analysis: fresh, files: filePages });
-  // Refresh only untouched AI-proposed requirements; keep anything the user acted on.
-  await prisma.claimEvidenceRequirement.deleteMany({
-    where: { claimId: claim.id, source: "ai_proposed", status: "missing" },
-  });
   const evidenceCreated = await generateEvidenceRequirements({ claimId: claim.id, missingDocuments: fresh.missingDocuments });
 
   // Propose resolution actions from the analysis; AI proposals require approval and dedupe on re-runs.
@@ -368,8 +374,9 @@ router.post("/:claimId/calls", limit("call", 5), asyncHandler(async (req, res) =
   const language = Object.hasOwn(LANGUAGES, req.body?.language) ? String(req.body.language) : undefined;
   if (claim.archivedAt) { res.status(409).json({ error: "Restore the claim first" }); return; }
 
-  // Optional claim party: resolve and validate the dial target through the party record.
-  let to = normalizePhone(req.body?.phone);
+  // Optional claim party: the destination ALWAYS comes from the resolved party
+  // record — a phone number in the request body cannot override an authorized party.
+  let to: string | null = null;
   let contactId = claim.contactId;
   let claimPartyId: string | undefined;
   if (req.body?.claimPartyId) {
@@ -377,7 +384,9 @@ router.post("/:claimId/calls", limit("call", 5), asyncHandler(async (req, res) =
     if (resolved.error) { res.status(resolved.status ?? 400).json({ error: resolved.error }); return; }
     claimPartyId = resolved.target!.partyId;
     contactId = resolved.target!.contactId;
-    to = to ?? resolved.target!.phone;
+    to = resolved.target!.phone;
+  } else {
+    to = normalizePhone(req.body?.phone);
   }
   if (!to) { res.status(400).json({ error: "Enter the number as +countrycode, e.g. +14155550123" }); return; }
   try {

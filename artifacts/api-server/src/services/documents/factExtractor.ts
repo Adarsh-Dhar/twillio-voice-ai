@@ -1,7 +1,9 @@
+import { createHash } from "crypto";
 import { prisma } from "@workspace/db-prisma";
 import type { ClaimAnalysis } from "../claimmate";
-import { verifyQuotation } from "./sourceVerifier";
+import { verifyQuotation, normalizeText } from "./sourceVerifier";
 import type { ExtractedPage } from "./documentExtractor";
+import { logger } from "../../lib/logger";
 
 export interface RawFact {
   key?: unknown;
@@ -69,20 +71,66 @@ export async function persistExtractedFacts(opts: {
     if (!fileEntry) { skipped++; continue; }
 
     const value = raw?.value;
-    await prisma.extractedFact.create({
-      data: {
-        claimId: opts.claimId,
-        fileId: fileEntry.fileId,
-        factKey: key.slice(0, 200),
-        value: (value ?? null) as object,
-        normalizedValue: typeof value === "string" ? value.slice(0, 500) : value != null ? String(value).slice(0, 500) : null,
-        sourcePage,
-        sourceQuote: quote?.slice(0, 2000) ?? null,
-        confidence: num(raw?.confidence),
-        verificationStatus,
-      },
-    });
-    created++;
+    const factKey = key.slice(0, 200);
+    const normalizedValue =
+      typeof value === "string" ? value.slice(0, 500) : value != null ? String(value).slice(0, 500) : null;
+    const dedupeKey = createHash("sha256")
+      .update(
+        [
+          opts.claimId,
+          fileEntry.fileId,
+          factKey,
+          sourcePage != null ? String(sourcePage) : "",
+          normalizeText(quote ?? ""),
+          normalizeText(normalizedValue ?? ""),
+        ].join("|"),
+      )
+      .digest("hex");
+
+    const candidate = {
+      value: (value ?? null) as object,
+      normalizedValue,
+      sourcePage,
+      sourceQuote: quote?.slice(0, 2000) ?? null,
+      confidence: num(raw?.confidence),
+      // An unverified re-extraction may promote itself, but must never downgrade
+      // a verified fact — that is handled by the conditional update below.
+      ...(verificationStatus === "verified" ? { verificationStatus } : {}),
+    };
+
+    try {
+      const existing = await prisma.extractedFact.findUnique({
+        where: { dedupeKey },
+        select: { id: true, verificationStatus: true },
+      });
+      if (existing?.verificationStatus === "verified") {
+        // Preserve user/AI-verified facts untouched.
+        skipped++;
+        continue;
+      }
+      if (existing) {
+        await prisma.extractedFact.update({
+          where: { id: existing.id },
+          data: candidate,
+        });
+      } else {
+        await prisma.extractedFact.create({
+          data: {
+            claimId: opts.claimId,
+            fileId: fileEntry.fileId,
+            factKey,
+            verificationStatus,
+            dedupeKey,
+            ...candidate,
+          },
+        });
+      }
+      created++;
+    } catch (err) {
+      // Unique-key race between concurrent analyses — treat as already persisted.
+      logger.warn({ err: (err as Error).message, claimId: opts.claimId }, "extracted fact upsert failed");
+      skipped++;
+    }
   }
   return { created, verified, skipped };
 }

@@ -6,6 +6,9 @@ import {
   createDispute,
   getDispute,
   saveSettlementLineItems,
+  listSettlementVersions,
+  getSettlementVersion,
+  DisputeValidationError,
 } from "../services/disputes/disputeService";
 import { analyzeRejection } from "../services/disputes/rejectionAnalyzer";
 import { parseSettlementItems } from "../services/disputes/settlementExtractor";
@@ -23,16 +26,22 @@ router.get("/", asyncHandler(async (_req, res) => {
 }, "Failed to load disputes"));
 
 router.post("/", asyncHandler(async (req, res) => {
-  const dispute = await createDispute(res.locals.claim.id, {
-    type: String(req.body?.type ?? "other"),
-    insurerReason: typeof req.body?.insurerReason === "string" ? req.body.insurerReason : null,
-    claimedAmount: req.body?.claimedAmount != null ? String(req.body.claimedAmount) : null,
-    offeredAmount: req.body?.offeredAmount != null ? String(req.body.offeredAmount) : null,
-    currency: typeof req.body?.currency === "string" ? req.body.currency : null,
-    deadlineAt: req.body?.deadlineAt ?? null,
-    sourceDocumentId: req.body?.sourceDocumentId ?? null,
-    policyClauseId: req.body?.policyClauseId ?? null,
-  });
+  let dispute;
+  try {
+    dispute = await createDispute(res.locals.claim.id, req.userId!, {
+      type: String(req.body?.type ?? "other"),
+      insurerReason: typeof req.body?.insurerReason === "string" ? req.body.insurerReason : null,
+      claimedAmount: req.body?.claimedAmount != null ? String(req.body.claimedAmount) : null,
+      offeredAmount: req.body?.offeredAmount != null ? String(req.body.offeredAmount) : null,
+      currency: typeof req.body?.currency === "string" ? req.body.currency : null,
+      deadlineAt: req.body?.deadlineAt ?? null,
+      sourceDocumentId: req.body?.sourceDocumentId ?? null,
+      policyClauseId: req.body?.policyClauseId ?? null,
+    });
+  } catch (err) {
+    if (err instanceof DisputeValidationError) { res.status(400).json({ error: err.message }); return; }
+    throw err;
+  }
   await prisma.claimEvent.create({
     data: { claimId: res.locals.claim.id, type: "edit", summary: `Dispute recorded: ${dispute.type}`, data: { source: "user", disputeId: dispute.id } },
   });
@@ -87,6 +96,8 @@ router.post("/:disputeId/analyze", asyncHandler(async (req, res) => {
       data: {
         status: "open",
         insurerReason: dispute.insurerReason ?? result.reason ?? null,
+        analysis: result as object,
+        analysisUpdatedAt: new Date(),
       },
     });
     await prisma.claimEvent.create({
@@ -112,15 +123,34 @@ router.post("/:disputeId/confirm", asyncHandler(async (req, res) => {
 router.get("/:disputeId/line-items", asyncHandler(async (req, res) => {
   const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
   if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
-  res.json(await prisma.settlementLineItem.findMany({ where: { disputeId: dispute.id }, orderBy: { createdAt: "asc" } }));
+  const version = req.query.version != null ? Number(req.query.version) : null;
+  if (version != null && Number.isFinite(version)) {
+    res.json(await getSettlementVersion(dispute.id, version));
+    return;
+  }
+  res.json(await prisma.settlementLineItem.findMany({
+    where: { disputeId: dispute.id, isCurrent: true },
+    orderBy: { createdAt: "asc" },
+  }));
 }, "Failed to load line items"));
+
+router.get("/:disputeId/line-items/versions", asyncHandler(async (req, res) => {
+  const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
+  if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
+  res.json(await listSettlementVersions(dispute.id));
+}, "Failed to load settlement versions"));
 
 router.post("/:disputeId/line-items", asyncHandler(async (req, res) => {
   const dispute = await ownedDispute(res.locals.claim.id, req.params.disputeId);
   if (!dispute) { res.status(404).json({ error: "Dispute not found" }); return; }
   const items = parseSettlementItems(req.body?.items ?? req.body);
-  const computation = await saveSettlementLineItems(dispute.id, res.locals.claim.id, items);
-  res.json(computation);
+  try {
+    const computation = await saveSettlementLineItems(dispute.id, res.locals.claim.id, items);
+    res.json(computation);
+  } catch (err) {
+    if (err instanceof DisputeValidationError) { res.status(404).json({ error: err.message }); return; }
+    throw err;
+  }
 }, "Failed to save line items"));
 
 router.post("/:disputeId/appeals", asyncHandler(async (req, res) => {

@@ -66,23 +66,51 @@ async function verifyContactOwner(ownerId: string, contactId: string | null | un
   return contact?.id ?? null;
 }
 
+/**
+ * Creates a ClaimParty. When no contactId is supplied, an internal service
+ * contact (owned by the same policyholder) is created in the same transaction
+ * so the party is always callable once communication is authorized.
+ */
 export async function createParty(claimId: string, ownerId: string, input: PartyInput) {
-  const contactId = await verifyContactOwner(ownerId, input.contactId);
-  if (input.contactId && !contactId) return { error: "contactId not found" as const };
-  return prisma.claimParty.create({
-    data: {
-      claimId,
-      role: input.role,
-      name: input.name,
-      organization: input.organization ?? null,
-      contactId,
-      phone: input.phone ?? null,
-      email: input.email ?? null,
-      communicationAllowed: input.communicationAllowed ?? false,
-      notes: input.notes ?? null,
-    },
+  if (input.contactId) {
+    const contactId = await verifyContactOwner(ownerId, input.contactId);
+    if (!contactId) return { error: "contactId not found" as const };
+  }
+  return prisma.$transaction(async (tx) => {
+    let contactId = input.contactId ?? null;
+    if (!contactId) {
+      const contact = await tx.account.create({
+        data: {
+          ownerId,
+          isService: true,
+          name: input.name,
+          business: input.organization ?? input.name,
+          category: input.role,
+          phone: input.phone ?? null,
+          contactEmail: input.email ?? null,
+        },
+        select: { id: true },
+      });
+      contactId = contact.id;
+    }
+    return tx.claimParty.create({
+      data: {
+        claimId,
+        role: input.role,
+        name: input.name,
+        organization: input.organization ?? null,
+        contactId,
+        phone: input.phone ?? null,
+        email: input.email ?? null,
+        communicationAllowed: input.communicationAllowed ?? false,
+        notes: input.notes ?? null,
+      },
+    });
   });
 }
+
+/** Fields that, when changed, should be mirrored onto the party's internal contact. */
+const SYNC_CONTACT_FIELDS = ["name", "organization", "phone", "email"] as const;
 
 export async function updateParty(partyId: string, claimId: string, ownerId: string, input: Partial<PartyInput>) {
   const party = await prisma.claimParty.findFirst({ where: { id: partyId, claimId } });
@@ -100,7 +128,32 @@ export async function updateParty(partyId: string, claimId: string, ownerId: str
     if (input.contactId && !contactId) return { error: "contactId not found" as const };
     data.contactId = contactId;
   }
-  return prisma.claimParty.update({ where: { id: party.id }, data });
+
+  const syncContact = SYNC_CONTACT_FIELDS.some((f) => input[f] !== undefined);
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.claimParty.update({ where: { id: party.id }, data });
+    // Keep the auto-created internal contact in sync. Only contacts that are not
+    // referenced as a claim's insurer contact or a policy's insurer are internal —
+    // shared insurer contacts must never be renamed through a party edit.
+    if (syncContact && party.contactId) {
+      const contactData: Record<string, unknown> = {};
+      if (input.name !== undefined) contactData.name = input.name;
+      if (input.organization !== undefined) contactData.business = input.organization ?? input.name ?? null;
+      if (input.phone !== undefined) contactData.phone = input.phone;
+      if (input.email !== undefined) contactData.contactEmail = input.email;
+      await tx.account.updateMany({
+        where: {
+          id: party.contactId,
+          ownerId,
+          isService: true,
+          claims: { none: {} },
+          insurerPolicies: { none: {} },
+        },
+        data: contactData,
+      });
+    }
+    return updated;
+  });
 }
 
 export async function deleteParty(partyId: string, claimId: string) {

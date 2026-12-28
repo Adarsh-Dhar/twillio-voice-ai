@@ -576,6 +576,7 @@ model PolicyClause {
   pageNumber         Int?
   sourceQuote        String?  @db.Text
   verificationStatus String   @default("unverified")
+  dedupeKey          String?  @unique
 
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
@@ -615,6 +616,7 @@ model ExtractedFact {
 
   sourcePage         Int?
   sourceQuote        String?
+  dedupeKey          String?  @unique
 
   confidence         Float?
   verificationStatus String   @default("unverified")
@@ -722,6 +724,7 @@ model ClaimEvidenceRequirement {
   dueAt       DateTime?
   verifiedAt  DateTime?
   verifiedBy  String?
+  reviewNotes String?  @db.Text
 
   source      String  @default("ai_proposed")
 
@@ -754,6 +757,9 @@ model ClaimDispute {
 
   deadlineAt  DateTime?
 
+  analysis          Json?
+  analysisUpdatedAt DateTime?
+
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -781,6 +787,10 @@ model SettlementLineItem {
   sourceFileId String?
   sourcePage   Int?
   verificationStatus String @default("unverified")
+  sourceQuote String?   @db.Text
+
+  comparisonVersion Int     @default(1)
+  isCurrent         Boolean @default(true)
 
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -789,6 +799,7 @@ model SettlementLineItem {
   sourceFile ContactFile? @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
 
   @@index([disputeId])
+  @@index([disputeId, comparisonVersion])
 }
 
 model AppealDraft {
@@ -797,6 +808,7 @@ model AppealDraft {
   disputeId   String?
 
   version     Int
+  versionKey  String  @unique
   content     String  @db.Text
   createdBy   String  @default("user")
   sourceReferences Json?
@@ -858,6 +870,7 @@ model NotificationOutbox {
   status      String   @default("pending")
   attempts    Int      @default(0)
   availableAt DateTime @default(now())
+  claimedAt   DateTime?
   sentAt      DateTime?
   readAt      DateTime?
   lastError   String?

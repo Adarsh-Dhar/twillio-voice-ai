@@ -43,6 +43,12 @@ export function EvidenceTab({ claim, analysis, reload }: { claim: any; analysis:
     else Object.assign(document.createElement('a'), { href, download: file.filename }).click();
   };
 
+  const evidenceAction = (item: EvidenceRequirement, action: string, body?: object) => {
+    const base = `/evidence/${item.id}`;
+    if (!action) return send(base, 'PATCH', body ?? {});
+    return send(`${base}/${action}`, 'POST', body ?? {});
+  };
+
   const evidence: EvidenceRequirement[] = claim.evidenceRequirements ?? [];
   const facts = claim.extractedFacts ?? [];
 
@@ -75,7 +81,14 @@ export function EvidenceTab({ claim, analysis, reload }: { claim: any; analysis:
         {busy && <LoaderCircle className="h-4 w-4 animate-spin" />}Analyze documents
       </button>
 
-      <EvidenceChecklist items={evidence} parties={claim.parties ?? []} />
+      <EvidenceChecklist
+        items={evidence}
+        parties={claim.parties ?? []}
+        files={claim.files ?? []}
+        busy={busy}
+        onAction={evidenceAction}
+        openDocument={openDocument}
+      />
 
       {analysis && (
         <div className="mt-4">

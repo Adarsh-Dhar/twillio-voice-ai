@@ -10,7 +10,7 @@ const button = 'rounded-full border border-card-border px-3 py-1.5 text-xs disab
 export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }) {
   const { toast } = useToast();
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({ name: '', role: 'other', phone: '', email: '', organization: '' });
+  const [form, setForm] = useState({ name: '', role: 'other', phone: '', email: '', organization: '', communicationAllowed: false });
   const [showForm, setShowForm] = useState(false);
   const parties = claim.parties ?? [];
 
@@ -33,8 +33,9 @@ export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }
   };
 
   const call = async (party: any) => {
-    if (!party.phone) { toast({ description: 'No phone number on this party.' }); return; }
-    if (!window.confirm(`Let ClaimMate call ${party.name} (${party.phone}) about this claim?`)) return;
+    const phone = party.phone ?? party.contact?.phone;
+    if (!phone) { toast({ description: 'No phone number on this party.' }); return; }
+    if (!window.confirm(`Let ClaimMate call ${party.name} (${phone}) about this claim?`)) return;
     setBusy(true);
     try {
       const res = await apiFetch(`${API_BASE_URL}/claims/${claim.id}/calls`, {
@@ -69,10 +70,18 @@ export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }
             <input value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="Email" className={input} />
           </div>
           <input value={form.organization} onChange={(e) => setForm({ ...form, organization: e.target.value })} placeholder="Organization (optional)" className={`${input} mt-2`} />
+          <label className="mt-2 flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={form.communicationAllowed}
+              onChange={(e) => setForm({ ...form, communicationAllowed: e.target.checked })}
+            />
+            I authorize ClaimMate to contact this party about this claim.
+          </label>
           <div className="mt-2 flex gap-2">
             <button className={button} disabled={busy || !form.name.trim()} onClick={async () => {
               if (await api('', 'POST', { ...form, phone: form.phone || undefined, email: form.email || undefined, organization: form.organization || undefined })) {
-                setForm({ name: '', role: 'other', phone: '', email: '', organization: '' }); setShowForm(false);
+                setForm({ name: '', role: 'other', phone: '', email: '', organization: '', communicationAllowed: false }); setShowForm(false);
               }
             }}>{busy && <LoaderCircle className="mr-1 inline h-3 w-3 animate-spin" />}Save</button>
             <button className={button} onClick={() => setShowForm(false)}>Cancel</button>
@@ -88,11 +97,26 @@ export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }
               <div>
                 <p className="font-medium">{p.name} <span className="text-xs text-muted-foreground">({p.role})</span></p>
                 <p className="text-xs text-muted-foreground">
-                  {[p.organization, p.phone, p.email].filter(Boolean).join(' · ') || 'no contact info'}
+                  {[p.organization, p.phone ?? p.contact?.phone, p.email].filter(Boolean).join(' · ') || 'no contact info'}
+                  {' · '}
+                  <span className={p.communicationAllowed ? 'text-green-700' : 'text-amber-700'}>
+                    {p.communicationAllowed ? 'calls authorized' : 'calls not authorized'}
+                  </span>
                 </p>
               </div>
               <div className="flex gap-1">
-                <button className={button} disabled={busy} onClick={() => call(p)} title="Call via ClaimMate"><Phone className="h-3.5 w-3.5" /></button>
+                <button
+                  className={button}
+                  disabled={busy || !p.communicationAllowed}
+                  onClick={() => call(p)}
+                  title={p.communicationAllowed ? 'Call via ClaimMate' : 'Authorize calls first'}
+                ><Phone className="h-3.5 w-3.5" /></button>
+                <button
+                  className={button}
+                  disabled={busy}
+                  onClick={() => api(`/${p.id}`, 'PATCH', { communicationAllowed: !p.communicationAllowed })}
+                  title={p.communicationAllowed ? 'Revoke call authorization' : 'Authorize calls'}
+                >{p.communicationAllowed ? 'Revoke' : 'Authorize'}</button>
                 <button className={button} disabled={busy} onClick={async () => { if (window.confirm(`Remove ${p.name} from this claim?`)) await api(`/${p.id}`, 'DELETE'); }}>Remove</button>
               </div>
             </div>

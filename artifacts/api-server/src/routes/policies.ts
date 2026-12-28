@@ -99,7 +99,13 @@ router.post("/:policyId/documents", upload.single("file"), asyncHandler(async (r
     id: file.id, filename: file.filename, mimeType: file.mimeType, data: new Uint8Array(file.data),
   });
   const indexed = await indexPolicyDocument(policy.id, file.id);
-  res.status(201).json({ id: file.id, extraction: { status: processed.extraction.status, pages: processed.extraction.totalPages }, fields: indexed.fields });
+  res.status(201).json({
+    id: file.id,
+    extraction: { status: processed.extraction.status, pages: processed.extraction.totalPages },
+    fields: indexed.fields,
+    clauses: indexed.clauses,
+    clauseStats: { verified: indexed.verified, unverified: indexed.unverified },
+  });
 }, "Failed to upload policy document"));
 
 router.get("/:policyId/clauses", asyncHandler(async (req, res) => {

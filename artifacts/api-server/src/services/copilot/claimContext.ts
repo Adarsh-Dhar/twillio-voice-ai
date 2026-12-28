@@ -10,7 +10,7 @@ export async function buildClaimContext(ownerId: string, claimId: string) {
         select: {
           id: true, policyNumber: true, policyType: true, status: true,
           effectiveFrom: true, effectiveTo: true, sumInsured: true, currency: true,
-          clauses: { select: { id: true, title: true, aiSummary: true, clauseText: true, pageNumber: true, verificationStatus: true }, take: 40 },
+          clauses: { select: { id: true, title: true, aiSummary: true, clauseText: true, pageNumber: true, verificationStatus: true, sourceFileId: true, sourceQuote: true }, take: 40 },
         },
       },
       parties: { select: { id: true, role: true, name: true, organization: true, phone: true, email: true, communicationAllowed: true } },
@@ -70,7 +70,9 @@ export async function buildClaimContext(ownerId: string, claimId: string) {
           sumInsured: claim.policy.sumInsured?.toString() ?? null,
           currency: claim.policy.currency,
           clauses: claim.policy.clauses.map((c) => ({
-            id: c.id, title: c.title, summary: clip(c.aiSummary, 300), page: c.pageNumber, verified: c.verificationStatus === "verified",
+            id: c.id, title: c.title, summary: clip(c.aiSummary, 300), page: c.pageNumber,
+            fileId: c.sourceFileId, quote: clip(c.sourceQuote, 300),
+            verified: c.verificationStatus === "verified" || c.verificationStatus === "ocr_matched",
           })),
         }
       : null,

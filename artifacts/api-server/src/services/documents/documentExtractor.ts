@@ -48,8 +48,7 @@ export function finalizeExtraction(
       total = MAX_TOTAL_CHARS;
     }
   }
-  const hasText = limited.some((p) => p.text.trim().length > 0);
-  const needsOcr = !hasText;
+  const needsOcr = limited.some((p) => !p.text.trim());
   const status = error ? "failed" : needsOcr || limited.length === 0 ? "partial" : "completed";
   return { documentType, pages: limited, totalPages: pages.length, needsOcr, status, error };
 }

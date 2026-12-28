@@ -3,26 +3,71 @@ import { LoaderCircle, Send } from 'lucide-react';
 import { API_BASE_URL, apiFetch } from '@/lib/api/shared';
 import { useToast } from '@/hooks/use-toast';
 
-interface Citation { label?: string; detail?: string; [k: string]: any }
+interface Citation {
+  type?: string;
+  id?: string;
+  label?: string;
+  detail?: string;
+  fileId?: string | null;
+  page?: number | null;
+  [k: string]: any
+}
 interface Message { id: string; role: string; content: string; citations?: Citation[] | null; toolName?: string | null; createdAt: string }
 interface Conversation { id: string; title: string; updatedAt: string; _count?: { messages: number } }
 
 const button = 'rounded-full border border-card-border px-3 py-1 text-xs disabled:opacity-50';
 
-function CitationList({ citations }: { citations?: Citation[] | null }) {
+const CITATION_TABS: Record<string, string> = {
+  action: 'actions',
+  party: 'parties',
+  dispute: 'disputes',
+  evidence: 'evidence',
+  policy: 'policy',
+};
+
+function CitationList({ citations, openDocument, onNavigate }: {
+  citations?: Citation[] | null;
+  openDocument: (file: { id: string }, page?: number | null) => void;
+  onNavigate: (tab: string) => void;
+}) {
   if (!citations?.length) return null;
   return (
     <div className="mt-2 space-y-1">
-      {citations.map((c, i) => (
-        <p key={i} className="rounded-lg border border-card-border px-2 py-1 text-xs text-muted-foreground">
-          <b>{c.label ?? 'Source'}:</b> {c.detail ?? JSON.stringify(c).slice(0, 140)}
-        </p>
-      ))}
+      {citations.map((c, i) => {
+        const label = c.label ?? 'Source';
+        const hasDoc = !!c.fileId && ['document', 'policy', 'evidence', 'fact'].includes(c.type ?? '');
+        const tab = CITATION_TABS[c.type ?? ''];
+        return (
+          <p key={i} className="rounded-lg border border-card-border px-2 py-1 text-xs text-muted-foreground">
+            {hasDoc ? (
+              <button
+                className="text-left underline"
+                onClick={() => openDocument({ id: c.fileId! }, c.page)}
+              >
+                <b>{label}:</b> {c.detail ?? `source${c.page ? `, page ${c.page}` : ''}`}
+              </button>
+            ) : tab ? (
+              <button className="text-left underline" onClick={() => onNavigate(tab)}>
+                <b>{label}</b>
+                <span className="text-muted-foreground"> · {c.type}</span>
+              </button>
+            ) : (
+              <span><b>{label}:</b> {c.detail ?? JSON.stringify(c).slice(0, 140)}</span>
+            )}
+          </p>
+        );
+      })}
     </div>
   );
 }
 
-export function ClaimCopilotPanel({ claimId, open, onClose }: { claimId: string; open: boolean; onClose: () => void }) {
+export function ClaimCopilotPanel({ claimId, open, onClose, openDocument, onNavigate }: {
+  claimId: string;
+  open: boolean;
+  onClose: () => void;
+  openDocument: (file: { id: string }, page?: number | null) => void;
+  onNavigate: (tab: string) => void;
+}) {
   const { toast } = useToast();
   const [convos, setConvos] = useState<Conversation[]>([]);
   const [convo, setConvo] = useState<(Conversation & { messages?: Message[] }) | null>(null);
@@ -97,7 +142,7 @@ export function ClaimCopilotPanel({ claimId, open, onClose }: { claimId: string;
               <div key={m.id} className={m.role === 'user' ? 'text-right' : ''}>
                 <div className={`inline-block max-w-[90%] rounded-xl px-3 py-2 text-sm ${m.role === 'user' ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
                   <p className="whitespace-pre-wrap">{m.content}</p>
-                  {m.role === 'assistant' && <CitationList citations={m.citations} />}
+                  {m.role === 'assistant' && <CitationList citations={m.citations} openDocument={openDocument} onNavigate={onNavigate} />}
                 </div>
                 {m.toolName && <p className="mt-0.5 text-[10px] text-muted-foreground">tools: {m.toolName}</p>}
               </div>

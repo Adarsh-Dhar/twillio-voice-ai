@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import { API_BASE_URL, apiFetch } from '@/lib/api/shared';
 import { useToast } from '@/hooks/use-toast';
@@ -19,7 +19,11 @@ function DisputeDetail({ claimId, dispute, onChanged }: { claimId: string; dispu
   const [edit, setEdit] = useState('');
   const [analysis, setAnalysis] = useState<any>(null);
 
-  const load = () => apiFetch(`${API_BASE_URL}/claims/${claimId}/disputes/${dispute.id}`).then((r) => (r.ok ? r.json() : null)).then(setDetail).catch(() => {});
+  const load = () => apiFetch(`${API_BASE_URL}/claims/${claimId}/disputes/${dispute.id}`).then((r) => (r.ok ? r.json() : null)).then((d) => {
+    setDetail(d);
+    // Persisted analysis survives refreshes; only fall back to nothing.
+    if (d?.analysis) setAnalysis(d.analysis);
+  }).catch(() => {});
   useEffect(() => { void load(); }, [dispute.id]);
 
   const call = async (path: string, method: string, body?: object) => {
@@ -53,8 +57,16 @@ function DisputeDetail({ claimId, dispute, onChanged }: { claimId: string; dispu
     const res = await apiFetch(`${API_BASE_URL}/claims/${claimId}/disputes/${dispute.id}/appeals/${draft.id}`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: edit }),
     });
-    if (res.ok) toast({ description: 'Appeal draft saved.' });
-    else toast({ variant: 'destructive', description: 'Save failed' });
+    if (!res.ok) {
+      toast({ variant: 'destructive', description: 'Save failed' });
+      return;
+    }
+    // Every save creates a new immutable version; the old one is untouched.
+    const newVersion = await res.json();
+    setDraft(newVersion);
+    setEdit(newVersion.content);
+    void load();
+    toast({ description: `Saved appeal version ${newVersion.version}` });
   };
 
   const lineItems: LineItem[] = detail?.lineItems ?? [];
@@ -147,32 +159,64 @@ function DisputeDetail({ claimId, dispute, onChanged }: { claimId: string; dispu
   );
 }
 
-function LegacyAppealEditor({ claim, analysis, send, busy }: { claim: any; analysis: any; send: (p: string, m: string, b?: object) => Promise<boolean>; busy: boolean }) {
-  const [text, setText] = useState(analysis?.appealDraft ?? '');
-  const [ai, setAi] = useState<string | null>(analysis?.appealDraftAi ?? null);
-  const [edited, setEdited] = useState(!!analysis?.appealDraftEdited);
+/** Claim-level appeal drafts — every save creates a new immutable AppealDraft version. */
+function ClaimAppealEditor({ claimId, initialText, busy, send }: { claimId: string; initialText?: string; busy: boolean; send: (p: string, m: string, b?: object) => Promise<boolean> }) {
+  const { toast } = useToast();
+  const [drafts, setDrafts] = useState<AppealDraft[]>([]);
+  const [text, setText] = useState(initialText ?? '');
   const [dirty, setDirty] = useState(false);
-  const dirtyRef = useRef(false);
-  dirtyRef.current = dirty;
-  const a = analysis;
-  if (!(a?.appealDraft || text || ai)) return null;
+  const [viewing, setViewing] = useState<string | null>(null);
+
+  const loadDrafts = () => apiFetch(`${API_BASE_URL}/claims/${claimId}/disputes/appeals`)
+    .then((r) => (r.ok ? r.json() : []))
+    .then(setDrafts)
+    .catch(() => {});
+  useEffect(() => { void loadDrafts(); }, [claimId]);
+
+  const latest = drafts[0] ?? null;
+  const shown = latest?.content ?? initialText ?? '';
+  const display = dirty ? text : (viewing ?? shown);
+
+  const save = async () => {
+    const content = display;
+    if (!content?.trim()) return;
+    const ok = await send('/disputes/appeals', 'POST', { content });
+    if (ok) {
+      setDirty(false);
+      setViewing(null);
+      setText('');
+      void loadDrafts();
+      toast({ description: 'Appeal draft saved as a new version.' });
+    }
+  };
+
+  if (!shown && drafts.length === 0 && !dirty) return null;
   return (
     <div className="mt-4 rounded-xl border border-card-border p-3">
       <div className="flex items-center justify-between gap-2">
-        <h4 className="text-sm font-semibold">Appeal draft (legacy, review before sending)</h4>
-        <span className="text-xs text-muted-foreground">{edited ? 'Edited by you — saved' : ai ? 'AI-generated' : ''}</span>
+        <h4 className="text-sm font-semibold">Appeal draft{latest ? ` — v${latest.version}` : ''}</h4>
+        <span className="text-xs text-muted-foreground">{latest ? `${latest.createdBy === 'ai' ? 'AI' : 'you'} · ${latest.status}` : 'AI-generated'}</span>
       </div>
-      <textarea value={text} onChange={(e) => { setText(e.target.value); setDirty(true); }} rows={8} className={`${input} mt-1`} />
+      <textarea
+        value={display}
+        onChange={(e) => { setText(e.target.value); setDirty(true); }}
+        rows={10}
+        className={`${input} mt-1 font-mono text-xs`}
+      />
       <div className="mt-2 flex gap-2">
-        <button className={button} disabled={busy || !dirty} onClick={async () => {
-          if (await send('/appeal', 'PUT', { text })) { setDirty(false); setEdited(ai !== null && text !== ai); }
-        }}>Save appeal draft</button>
-        {edited && ai && (
-          <button className={button} disabled={busy} onClick={async () => {
-            if (await send('/appeal', 'PUT', { revert: true })) { setText(ai); setEdited(false); setDirty(false); }
-          }}>Restore AI draft</button>
-        )}
+        <button className={button} disabled={busy || (!dirty && !viewing && !!latest)} onClick={save}>Save as new version</button>
+        {(dirty || viewing) && <button className={button} onClick={() => { setText(''); setDirty(false); setViewing(null); }}>Discard edits</button>}
       </div>
+      {drafts.length > 1 && (
+        <ul className="mt-2 space-y-1 text-xs">
+          {drafts.map((a) => (
+            <li key={a.id} className="flex items-center justify-between gap-2">
+              <span>v{a.version} · {a.createdBy === 'ai' ? 'AI' : 'you'} · {a.status} · {new Date(a.createdAt).toLocaleDateString()}</span>
+              <button className="underline" onClick={() => { setViewing(a.content); setDirty(false); setText(''); }}>view</button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -225,7 +269,7 @@ export function DisputesTab({ claim, reload, send, busy }: { claim: any; reload:
       )}
       {disputes.length === 0 && <p className="mt-2 text-sm text-muted-foreground">No disputes recorded.</p>}
       {disputes.map((d: any) => <DisputeDetail key={d.id} claimId={claim.id} dispute={d} onChanged={reload} />)}
-      <LegacyAppealEditor claim={claim} analysis={claim.analysis} send={send} busy={busy} />
+      <ClaimAppealEditor claimId={claim.id} initialText={claim.analysis?.appealDraftAi ?? claim.analysis?.appealDraft} busy={busy} send={send} />
     </div>
   );
 }

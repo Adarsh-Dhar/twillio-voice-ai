@@ -7,7 +7,8 @@ export type PresenceEvent =
   | { type: 'post_call_question'; queryId: string; question: string; contactId: string }
   | { type: 'handoff_request'; handoffId: string; callId: string; contactName: string; reason: string; summary: string; expiresInMs: number }
   | { type: 'agent_call'; direction: 'outbound' | 'inbound'; callId: string; contactName: string | null; title: string | null }
-  | { type: 'agent_call_done'; callId: string; contactName: string | null; outcome: string | null; summary: string | null };
+  | { type: 'agent_call_done'; callId: string; contactName: string | null; outcome: string | null; summary: string | null }
+  | { type: 'notification'; kind: string; payload: { title?: string; body?: string; url?: string; claimId?: string; actionId?: string } };
 
 /**
  * Keeps a WebSocket open to the server's presence registry (/presence)
@@ -28,7 +29,8 @@ export function usePresence(
   onPostCallQuestion?: (event: Extract<PresenceEvent, { type: 'post_call_question' }>) => void,
   onAgentCall?: (event: Extract<PresenceEvent, { type: 'agent_call' }>) => void,
   onHandoffRequest?: (event: Extract<PresenceEvent, { type: 'handoff_request' }>) => void,
-  onAgentCallDone?: (event: Extract<PresenceEvent, { type: 'agent_call_done' }>) => void
+  onAgentCallDone?: (event: Extract<PresenceEvent, { type: 'agent_call_done' }>) => void,
+  onNotification?: (event: Extract<PresenceEvent, { type: 'notification' }>) => void
 ) {
   const onIncomingCallRef = useRef(onIncomingCall);
   const onCallStatusRef = useRef(onCallStatus);
@@ -37,6 +39,7 @@ export function usePresence(
   const onAgentCallRef = useRef(onAgentCall);
   const onHandoffRequestRef = useRef(onHandoffRequest);
   const onAgentCallDoneRef = useRef(onAgentCallDone);
+  const onNotificationRef = useRef(onNotification);
 
   onIncomingCallRef.current = onIncomingCall;
   onCallStatusRef.current = onCallStatus;
@@ -45,6 +48,7 @@ export function usePresence(
   onAgentCallRef.current = onAgentCall;
   onHandoffRequestRef.current = onHandoffRequest;
   onAgentCallDoneRef.current = onAgentCallDone;
+  onNotificationRef.current = onNotification;
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -76,6 +80,8 @@ export function usePresence(
             onAgentCallRef.current?.(msg as Extract<PresenceEvent, { type: 'agent_call' }>);
           } else if (msg?.type === 'agent_call_done') {
             onAgentCallDoneRef.current?.(msg as Extract<PresenceEvent, { type: 'agent_call_done' }>);
+          } else if (msg?.type === 'notification') {
+            onNotificationRef.current?.(msg as Extract<PresenceEvent, { type: 'notification' }>);
           }
         } catch (err) {
           console.error('Failed to parse presence message:', err);

@@ -9,7 +9,7 @@ vi.mock("@workspace/db-prisma", () => ({
       findFirst: async ({ where }: any) => (where.id === "claim-a" && where.ownerId === "alice" ? { id: "claim-a", contactId: "c" } : null),
       update: writes, delete: writes,
     },
-    contactFile: { findFirst: async ({ where }: any) => { expect(where.claimId).toBe("claim-a"); return null; }, deleteMany: writes, create: writes },
+    contactFile: { findFirst: async ({ where }: any) => { expect(where.OR).toContainEqual({ claimId: "claim-a" }); return null; }, deleteMany: writes, create: writes },
     claimEvent: { findFirst: async () => null, create: writes },
   },
 }));

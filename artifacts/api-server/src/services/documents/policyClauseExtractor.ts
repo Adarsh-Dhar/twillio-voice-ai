@@ -1,7 +1,9 @@
+import { createHash } from "crypto";
 import { prisma } from "@workspace/db-prisma";
 import type { ClaimAnalysis } from "../claimmate";
-import { verifyQuotation } from "./sourceVerifier";
+import { verifyQuotation, normalizeText } from "./sourceVerifier";
 import type { FilePages } from "./factExtractor";
+import { logger } from "../../lib/logger";
 
 export interface RawClause {
   file?: unknown;
@@ -16,11 +18,17 @@ const num = (v: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
+function clauseDedupeKey(policyId: string, fileId: string | null, quote: string): string {
+  return createHash("sha256")
+    .update([policyId, fileId ?? "", normalizeText(quote)].join("|"))
+    .digest("hex");
+}
+
 /**
  * Persists policy clauses against the claim's InsurancePolicy.
  * Clauses are only stored when the claim is linked to a policy; their quotes are
- * verified against extracted page text. Re-analysis replaces unverified AI clauses
- * but keeps user-verified ones.
+ * verified against extracted page text. Re-analysis upserts unverified AI clauses
+ * by dedupeKey and never deletes or downgrades verified/user-reviewed clauses.
  */
 export async function persistPolicyClauses(opts: {
   claimId: string;
@@ -29,19 +37,6 @@ export async function persistPolicyClauses(opts: {
   files: FilePages[];
 }): Promise<{ created: number; verified: number; skipped: number }> {
   if (!opts.policyId) return { created: 0, verified: 0, skipped: (opts.analysis.clauses ?? []).length };
-
-  // Replace previous unverified AI clauses sourced from this claim's files only —
-  // a policy can be shared by multiple claims, so never touch other claims' clauses.
-  const fileIds = opts.files.map((f) => f.fileId);
-  if (fileIds.length > 0) {
-    await prisma.policyClause.deleteMany({
-      where: {
-        policyId: opts.policyId,
-        verificationStatus: { not: "verified" },
-        sourceFileId: { in: fileIds },
-      },
-    });
-  }
 
   let created = 0;
   let verified = 0;
@@ -68,27 +63,34 @@ export async function persistPolicyClauses(opts: {
       }
     }
 
-    // Avoid duplicating a clause already stored for this policy.
-    const dupe = await prisma.policyClause.findFirst({
-      where: { policyId: opts.policyId, clauseText: quote.slice(0, 10000) },
-      select: { id: true },
-    });
-    if (dupe) { skipped++; continue; }
+    const dedupeKey = clauseDedupeKey(opts.policyId, sourceFileId, quote);
 
-    await prisma.policyClause.create({
-      data: {
-        policyId: opts.policyId,
-        sourceFileId,
-        clauseNumber: null,
-        title: meaning ? meaning.slice(0, 200) : null,
-        clauseText: quote.slice(0, 10000),
-        aiSummary: meaning?.slice(0, 5000) ?? null,
-        pageNumber,
-        sourceQuote: quote.slice(0, 2000),
-        verificationStatus,
-      },
-    });
-    created++;
+    try {
+      await prisma.policyClause.upsert({
+        where: { dedupeKey },
+        create: {
+          policyId: opts.policyId,
+          sourceFileId,
+          clauseNumber: null,
+          title: meaning ? meaning.slice(0, 200) : null,
+          clauseText: quote.slice(0, 10000),
+          aiSummary: meaning?.slice(0, 5000) ?? null,
+          pageNumber,
+          sourceQuote: quote.slice(0, 2000),
+          verificationStatus,
+          dedupeKey,
+        },
+        // Refresh unverified candidates; never downgrade verified/reviewed rows.
+        update: {
+          aiSummary: meaning?.slice(0, 5000) ?? undefined,
+          ...(verificationStatus === "verified" ? { verificationStatus, pageNumber } : {}),
+        },
+      });
+      created++;
+    } catch (err) {
+      logger.warn({ err: (err as Error).message, policyId: opts.policyId }, "policy clause upsert failed");
+      skipped++;
+    }
   }
   return { created, verified, skipped };
 }

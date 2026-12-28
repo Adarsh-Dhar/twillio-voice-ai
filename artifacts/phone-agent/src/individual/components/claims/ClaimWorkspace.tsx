@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Sparkles } from 'lucide-react';
 import { Link } from 'wouter';
 import { API_BASE_URL, apiFetch } from '@/lib/api/shared';
+import { useToast } from '@/hooks/use-toast';
 import { OverviewTab } from './tabs/OverviewTab';
 import { EvidenceTab } from './tabs/EvidenceTab';
 import { PolicyTab } from './tabs/PolicyTab';
@@ -21,7 +22,24 @@ export function ClaimWorkspace({ claim, send, busy, reload }: {
 }) {
   const [tab, setTab] = useState<Tab>('overview');
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const { toast } = useToast();
   const analysis = claim.analysis;
+
+  // Opens a claim document through the authenticated endpoint; PDFs open at the cited page.
+  const openDocument = async (file: { id: string; filename?: string; mimeType?: string }, page?: number | null) => {
+    const res = await apiFetch(`${API_BASE_URL}/claims/${claim.id}/documents/${file.id}`);
+    if (!res.ok) { toast({ variant: 'destructive', description: 'Could not open the source document.' }); return; }
+    const blob = await res.blob();
+    const isPdf = (file.mimeType ?? res.headers.get('content-type') ?? '').includes('pdf') || /\.pdf$/i.test(file.filename ?? '');
+    const href = URL.createObjectURL(blob);
+    if (isPdf) {
+      const win = window.open('', '_blank');
+      if (win) win.location.href = page ? `${href}#page=${page}` : href;
+      else window.open(href, '_blank');
+    } else {
+      Object.assign(document.createElement('a'), { href, download: file.filename ?? 'document' }).click();
+    }
+  };
   const activeActions = (claim.actions ?? []).filter((a: any) => a.status === 'active' || a.status === 'proposed').length;
 
   return (
@@ -68,7 +86,13 @@ export function ClaimWorkspace({ claim, send, busy, reload }: {
           {tab === 'disputes' && <DisputesTab claim={claim} reload={reload} send={send} busy={busy} />}
         </div>
       </div>
-      <ClaimCopilotPanel claimId={claim.id} open={copilotOpen} onClose={() => setCopilotOpen(false)} />
+      <ClaimCopilotPanel
+        claimId={claim.id}
+        open={copilotOpen}
+        onClose={() => setCopilotOpen(false)}
+        openDocument={openDocument}
+        onNavigate={(t) => setTab(t as Tab)}
+      />
     </div>
   );
 }

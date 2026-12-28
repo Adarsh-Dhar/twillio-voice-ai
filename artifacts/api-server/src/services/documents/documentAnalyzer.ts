@@ -28,18 +28,29 @@ export async function processDocumentFile(file: {
   });
 
   await prisma.$transaction(async (tx) => {
-    await tx.documentPage.deleteMany({ where: { fileId: file.id } });
-    if (extraction.pages.length > 0) {
-      await tx.documentPage.createMany({
-        data: extraction.pages.map((p) => ({
+    // Upsert by (fileId, pageNumber) so page IDs stay stable across re-analysis;
+    // citations stored against DocumentPage.id keep working.
+    for (const p of extraction.pages) {
+      await tx.documentPage.upsert({
+        where: { fileId_pageNumber: { fileId: file.id, pageNumber: p.pageNumber } },
+        create: {
           fileId: file.id,
           pageNumber: p.pageNumber,
           textContent: p.text,
           extractionMethod: p.method,
           confidence: p.confidence ?? null,
-        })),
+        },
+        update: {
+          textContent: p.text,
+          extractionMethod: p.method,
+          confidence: p.confidence ?? null,
+        },
       });
     }
+    // Drop pages that no longer exist (document shrank between analyses).
+    await tx.documentPage.deleteMany({
+      where: { fileId: file.id, pageNumber: { gt: extraction.totalPages } },
+    });
     await tx.contactFile.update({
       where: { id: file.id },
       data: {
