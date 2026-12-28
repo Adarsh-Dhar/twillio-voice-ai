@@ -26,6 +26,18 @@ function backoffMs(attempts: number): number {
   return Math.min(BASE_BACKOFF_MS * 2 ** Math.max(0, attempts - 1), MAX_BACKOFF_MS);
 }
 
+/**
+ * Pure retry decision. `attempts` is the count AFTER claimBatch()'s
+ * increment — i.e. the attempt that just failed. With MAX_ATTEMPTS = 8 the
+ * schedule is 30s, 60s, 120s, 240s, 480s, 960s, 1920s(capped 30m), then dead.
+ */
+export function getWorkflowRetryDecision(attempts: number): { exhausted: boolean; backoffMs: number } {
+  return {
+    exhausted: attempts >= MAX_ATTEMPTS,
+    backoffMs: backoffMs(attempts),
+  };
+}
+
 interface OutboxRow {
   id: string;
   claimId: string;
@@ -80,7 +92,10 @@ async function markProcessed(id: string) {
 
 async function markFailed(row: OutboxRow, err: unknown, now: Date) {
   const message = err instanceof Error ? err.message.slice(0, 500) : "unknown";
-  const exhausted = row.attempts + 1 >= MAX_ATTEMPTS;
+  // claimBatch() already incremented attempts — row.attempts IS the attempt
+  // number that just failed. Adding another +1 here was an off-by-one that
+  // killed events one attempt early.
+  const { exhausted, backoffMs: delay } = getWorkflowRetryDecision(row.attempts);
   await prisma.workflowEventOutbox.update({
     where: { id: row.id },
     data: exhausted
@@ -89,7 +104,7 @@ async function markFailed(row: OutboxRow, err: unknown, now: Date) {
           status: "failed",
           claimedAt: null,
           lastError: message,
-          availableAt: new Date(now.getTime() + backoffMs(row.attempts + 1)),
+          availableAt: new Date(now.getTime() + delay),
         },
   });
 }

@@ -1,6 +1,6 @@
 import { Router, type IRouter, type RequestHandler } from "express";
 import { GoogleGenAI } from "@google/genai";
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 import { logger } from "../lib/logger";
 import { asyncHandler } from "../lib/asyncHandler";
 import { dialContact, normalizePhone } from "../services/twilioCall";
@@ -191,17 +191,143 @@ router.patch("/:claimId", asyncHandler(async (req, res) => {
   res.sendStatus(204);
 }, "Failed to save claim"));
 
-/** The policyholder confirms (and may correct) what was extracted from a call. */
+/** Roles whose calls may produce insurer-side workflow events. */
+const INSURER_ROLES = new Set(["insurer", "tpa"]);
+const CLINICAL_ROLES = new Set(["hospital", "doctor"]);
+
+/** Verified discharge/summary evidence on the claim (requirement or fact). */
+async function hasVerifiedDischargeEvidence(
+  tx: Prisma.TransactionClient,
+  claimId: string,
+): Promise<boolean> {
+  const reqCount = await tx.claimEvidenceRequirement.count({
+    where: {
+      claimId,
+      status: "verified",
+      OR: [
+        { code: { contains: "discharge", mode: "insensitive" } },
+        { title: { contains: "discharge", mode: "insensitive" } },
+        { code: { contains: "medical_record", mode: "insensitive" } },
+      ],
+    },
+  });
+  if (reqCount > 0) return true;
+  const factCount = await tx.extractedFact.count({
+    where: {
+      claimId,
+      verificationStatus: "verified",
+      OR: [
+        { factKey: { contains: "discharge", mode: "insensitive" } },
+        { factKey: { contains: "medical_record", mode: "insensitive" } },
+      ],
+    },
+  });
+  return factCount > 0;
+}
+
+/**
+ * The policyholder confirms (and may correct) what was extracted from a call.
+ * Confirmed insurer/TPA/clinical milestones are enqueued as durable workflow
+ * events in the SAME transaction — AI proposals alone never advance workflows.
+ */
 router.post("/:claimId/events/:eventId/confirm", asyncHandler(async (req, res) => {
-  const event = await prisma.claimEvent.findFirst({ where: { id: String(req.params.eventId), claimId: res.locals.claim.id, type: "update" } });
+  const claim = res.locals.claim;
+  const event = await prisma.claimEvent.findFirst({ where: { id: String(req.params.eventId), claimId: claim.id, type: "update" } });
   if (!event) { res.status(404).json({ error: "Update not found" }); return; }
   const { data, error } = details(req.body);
   if (error) { res.status(400).json({ error }); return; }
-  await prisma.$transaction([
-    prisma.claim.update({ where: { id: res.locals.claim.id }, data }),
+  // Explicit milestone confirmations — booleans only, never event types.
+  const confirmPreAuthorization = req.body?.confirmPreAuthorization === true;
+  const confirmTreatmentCompleted = req.body?.confirmTreatmentCompleted === true;
+
+  await prisma.$transaction(async (tx) => {
+    await tx.claim.update({ where: { id: claim.id }, data });
     // The extracted values stay as they were; what the user confirmed is stored beside them.
-    prisma.claimEvent.update({ where: { id: event.id }, data: { data: { ...(event.data as object), confirmed: data } } }),
-  ]);
+    const milestones = (event.data as Record<string, unknown> | null)?.cashlessMilestones as
+      | { preAuthorization?: { status?: string | null; reference?: string | null } | null;
+          treatmentCompleted?: { value?: boolean | null } | null }
+      | null
+      | undefined;
+    const confirmedMilestones: Record<string, unknown> = {};
+    if (confirmPreAuthorization && milestones?.preAuthorization) {
+      confirmedMilestones.preAuthorization = milestones.preAuthorization;
+    }
+    if (confirmTreatmentCompleted && milestones?.treatmentCompleted) {
+      confirmedMilestones.treatmentCompleted = milestones.treatmentCompleted;
+    }
+    await tx.claimEvent.update({
+      where: { id: event.id },
+      data: {
+        data: {
+          ...(event.data as Record<string, unknown>),
+          confirmed: data,
+          confirmedMilestones,
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    // Resolve the call this update came from and its destination party.
+    const call = event.callId
+      ? await tx.call.findUnique({
+          where: { id: event.callId },
+          select: { id: true, claimId: true, claimPartyId: true, claimParty: { select: { role: true } } },
+        })
+      : null;
+    if (!call || call.claimId !== claim.id) return;
+    const partyRole = call.claimParty?.role ?? null;
+    const insurerParty = partyRole !== null && INSURER_ROLES.has(partyRole);
+    const clinicalParty = partyRole !== null && CLINICAL_ROLES.has(partyRole);
+
+    const emit = (type: string, payload: Record<string, unknown>) =>
+      enqueueWorkflowEvent(tx, {
+        claimId: claim.id,
+        type,
+        source: "user",
+        idempotencyKey: `call-confirmation:${event.id}:${type}`,
+        payload: { ...payload, via: "call_confirmation" },
+      });
+
+    const confirmedStatus = typeof data.status === "string" ? data.status : null;
+    const settlement = typeof data.settlementAmount === "string" ? data.settlementAmount.trim() : "";
+
+    if (insurerParty) {
+      if (confirmedStatus === "under_review") {
+        await emit("insurer.acknowledged", { status: "under_review" });
+      } else if (confirmedStatus === "approved" || confirmedStatus === "partially_approved" || confirmedStatus === "rejected") {
+        await emit("insurer.decision", { decision: confirmedStatus });
+      }
+      if (settlement) {
+        // A settlement figure is an offer/detail — payment is only claimed
+        // when the policyholder explicitly confirms actual payment (paid).
+        await emit("settlement.received", {
+          settlementAmount: settlement,
+          paymentConfirmed: confirmedStatus === "paid",
+        });
+      }
+      // Pre-authorization requires a cashless claim, an insurer/TPA call and
+      // a proposal actually extracted from that call's transcript.
+      if (
+        claim.claimType === "cashless" &&
+        confirmPreAuthorization &&
+        milestones?.preAuthorization?.status
+      ) {
+        await emit("preauth.received", {
+          status: milestones.preAuthorization.status,
+          reference: milestones.preAuthorization.reference ?? null,
+        });
+      }
+    }
+
+    // Treatment completion needs explicit confirmation plus a hospital/doctor
+    // call or independently verified discharge evidence.
+    if (
+      confirmTreatmentCompleted &&
+      milestones?.treatmentCompleted?.value === true &&
+      (clinicalParty || (await hasVerifiedDischargeEvidence(tx, claim.id)))
+    ) {
+      await emit("treatment.completed", {});
+    }
+  });
   res.sendStatus(204);
 }, "Failed to confirm update"));
 

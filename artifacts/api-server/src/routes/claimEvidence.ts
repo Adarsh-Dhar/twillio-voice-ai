@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
 import { scheduleReadinessReassessment } from "../services/readiness/readinessEngine";
 import { enqueueWorkflowEvent } from "../services/workflows/workflowEventService";
@@ -10,6 +10,8 @@ const router: IRouter = Router({ mergeParams: true });
 const EVIDENCE_STATUSES = ["missing", "requested", "uploaded", "verified", "rejected", "not_applicable"] as const;
 type EvidenceStatus = (typeof EVIDENCE_STATUSES)[number];
 
+type Tx = Prisma.TransactionClient;
+
 const ownedRequirement = (claimId: string, id: unknown) =>
   prisma.claimEvidenceRequirement.findFirst({
     where: { id: String(id), claimId },
@@ -19,8 +21,8 @@ const ownedRequirement = (claimId: string, id: unknown) =>
     },
   });
 
-function event(claimId: string, summary: string, data: Record<string, unknown>) {
-  return prisma.claimEvent.create({
+function createEvidenceEvent(tx: Tx, claimId: string, summary: string, data: Record<string, unknown>) {
+  return tx.claimEvent.create({
     data: { claimId, type: "edit", summary, data: { source: "user", ...data } },
   });
 }
@@ -28,22 +30,24 @@ function event(claimId: string, summary: string, data: Record<string, unknown>) 
 /**
  * When every evidence requirement reaches a terminal-good state
  * (verified / not_applicable), emit the durable evidence.all_verified event.
+ * Runs inside the caller's transaction — an enqueue failure rolls back the
+ * evidence change rather than silently leaving the workflow inconsistent.
  * `triggerId` keeps the idempotency key unique per triggering requirement.
  */
-async function maybeEmitAllVerified(claimId: string, triggerId: string) {
-  const outstanding = await prisma.claimEvidenceRequirement.count({
+async function maybeEmitAllVerified(tx: Tx, claimId: string, triggerId: string) {
+  const outstanding = await tx.claimEvidenceRequirement.count({
     where: { claimId, status: { notIn: ["verified", "not_applicable"] } },
   });
   if (outstanding > 0) return;
-  const total = await prisma.claimEvidenceRequirement.count({ where: { claimId } });
+  const total = await tx.claimEvidenceRequirement.count({ where: { claimId } });
   if (total === 0) return;
-  await enqueueWorkflowEvent(prisma, {
+  await enqueueWorkflowEvent(tx, {
     claimId,
     type: "evidence.all_verified",
-    source: "system",
+    source: "user",
     idempotencyKey: `evidence.all_verified:${claimId}:${triggerId}`,
     payload: { requirementCount: total },
-  }).catch((err) => console.error("evidence.all_verified enqueue failed", err));
+  });
 }
 
 router.get("/", asyncHandler(async (_req, res) => {
@@ -98,14 +102,18 @@ router.patch("/:id", asyncHandler(async (req, res) => {
   }
   if (Object.keys(data).length === 0) { res.json(req0); return; }
 
-  const updated = await prisma.claimEvidenceRequirement.update({ where: { id: req0.id }, data });
-  await event(res.locals.claim.id, `Evidence requirement updated: ${updated.title}`, {
-    evidenceId: updated.id, changes: Object.keys(data),
+  const claimId = res.locals.claim.id;
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.claimEvidenceRequirement.update({ where: { id: req0.id }, data });
+    const audit = await createEvidenceEvent(tx, claimId, `Evidence requirement updated: ${row.title}`, {
+      evidenceId: row.id, changes: Object.keys(data),
+    });
+    if (data.status === "verified" || data.status === "not_applicable") {
+      await maybeEmitAllVerified(tx, claimId, audit.id);
+    }
+    return row;
   });
-  if (data.status !== undefined) scheduleReadinessReassessment(res.locals.claim.id, "evidence.updated");
-  if (data.status === "verified" || data.status === "not_applicable") {
-    await maybeEmitAllVerified(res.locals.claim.id, updated.id);
-  }
+  if (data.status !== undefined) scheduleReadinessReassessment(claimId, "evidence.updated");
   res.json(updated);
 }, "Failed to update evidence requirement"));
 
@@ -114,11 +122,14 @@ router.post("/:id/approve", asyncHandler(async (req, res) => {
   const req0 = await ownedRequirement(res.locals.claim.id, req.params.id);
   if (!req0) { res.status(404).json({ error: "Requirement not found" }); return; }
   if (req0.source !== "ai_proposed") { res.json(req0); return; }
-  const updated = await prisma.claimEvidenceRequirement.update({
-    where: { id: req0.id },
-    data: { source: "user_confirmed" },
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.claimEvidenceRequirement.update({
+      where: { id: req0.id },
+      data: { source: "user_confirmed" },
+    });
+    await createEvidenceEvent(tx, res.locals.claim.id, `Evidence requirement approved: ${row.title}`, { evidenceId: row.id });
+    return row;
   });
-  await event(res.locals.claim.id, `Evidence requirement approved: ${updated.title}`, { evidenceId: updated.id });
   res.json(updated);
 }, "Failed to approve evidence requirement"));
 
@@ -143,12 +154,15 @@ router.post("/:id/link-document", asyncHandler(async (req, res) => {
   });
   if (!file) { res.status(404).json({ error: "Document not found on this claim or its policy" }); return; }
 
-  const updated = await prisma.claimEvidenceRequirement.update({
-    where: { id: req0.id },
-    data: { sourceFileId: file.id, status: "uploaded" satisfies EvidenceStatus },
-  });
-  await event(claim.id, `Evidence linked: ${updated.title} ← ${file.filename}`, {
-    evidenceId: updated.id, fileId: file.id,
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.claimEvidenceRequirement.update({
+      where: { id: req0.id },
+      data: { sourceFileId: file.id, status: "uploaded" satisfies EvidenceStatus },
+    });
+    await createEvidenceEvent(tx, claim.id, `Evidence linked: ${row.title} ← ${file.filename}`, {
+      evidenceId: row.id, fileId: file.id,
+    });
+    return row;
   });
   scheduleReadinessReassessment(claim.id, "evidence.linked");
   res.json(updated);
@@ -156,21 +170,34 @@ router.post("/:id/link-document", asyncHandler(async (req, res) => {
 
 /** Mark evidence verified — requires a linked document and a human reviewer. */
 router.post("/:id/verify", asyncHandler(async (req, res) => {
-  const req0 = await ownedRequirement(res.locals.claim.id, req.params.id);
+  const claim = res.locals.claim;
+  // Pre-checks preserve the HTTP error contract; the in-transaction re-check
+  // guards against a concurrent mutation between read and write.
+  const req0 = await ownedRequirement(claim.id, req.params.id);
   if (!req0) { res.status(404).json({ error: "Requirement not found" }); return; }
   if (!req0.sourceFileId) { res.status(409).json({ error: "Link a document before verifying" }); return; }
-  const updated = await prisma.claimEvidenceRequirement.update({
-    where: { id: req0.id },
-    data: {
-      status: "verified",
-      verifiedAt: new Date(),
-      verifiedBy: req.userId,
-      ...(typeof req.body?.reviewNotes === "string" ? { reviewNotes: req.body.reviewNotes.slice(0, 5000) } : {}),
-    },
+  const updated = await prisma.$transaction(async (tx) => {
+    const req0 = await tx.claimEvidenceRequirement.findFirst({
+      where: { id: String(req.params.id), claimId: claim.id },
+    });
+    if (!req0) throw new Error("Requirement not found");
+    if (!req0.sourceFileId) throw new Error("A document must be linked before verification");
+    const result = await tx.claimEvidenceRequirement.update({
+      where: { id: req0.id },
+      data: {
+        status: "verified",
+        verifiedAt: new Date(),
+        verifiedBy: req.userId,
+        reviewNotes: typeof req.body?.reviewNotes === "string"
+          ? req.body.reviewNotes.slice(0, 5000)
+          : req0.reviewNotes,
+      },
+    });
+    const audit = await createEvidenceEvent(tx, claim.id, `Evidence verified: ${result.title}`, { evidenceId: result.id });
+    await maybeEmitAllVerified(tx, claim.id, audit.id);
+    return result;
   });
-  await event(res.locals.claim.id, `Evidence verified: ${updated.title}`, { evidenceId: updated.id });
-  await maybeEmitAllVerified(res.locals.claim.id, updated.id);
-  scheduleReadinessReassessment(res.locals.claim.id, "evidence.verified");
+  scheduleReadinessReassessment(claim.id, "evidence.verified");
   res.json(updated);
 }, "Failed to verify evidence"));
 
@@ -180,30 +207,38 @@ router.post("/:id/reject", asyncHandler(async (req, res) => {
   if (!req0) { res.status(404).json({ error: "Requirement not found" }); return; }
   const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
   if (!reason) { res.status(400).json({ error: "A rejection reason is required" }); return; }
-  const updated = await prisma.claimEvidenceRequirement.update({
-    where: { id: req0.id },
-    data: { status: "rejected", reviewNotes: reason.slice(0, 5000), verifiedAt: null, verifiedBy: null },
+  const claimId = res.locals.claim.id;
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.claimEvidenceRequirement.update({
+      where: { id: req0.id },
+      data: { status: "rejected", reviewNotes: reason.slice(0, 5000), verifiedAt: null, verifiedBy: null },
+    });
+    await createEvidenceEvent(tx, claimId, `Evidence rejected: ${row.title}`, { evidenceId: row.id, reason });
+    return row;
   });
-  await event(res.locals.claim.id, `Evidence rejected: ${updated.title}`, { evidenceId: updated.id, reason });
-  scheduleReadinessReassessment(res.locals.claim.id, "evidence.rejected");
+  scheduleReadinessReassessment(claimId, "evidence.rejected");
   res.json(updated);
 }, "Failed to reject evidence"));
 
 router.post("/:id/not-applicable", asyncHandler(async (req, res) => {
   const req0 = await ownedRequirement(res.locals.claim.id, req.params.id);
   if (!req0) { res.status(404).json({ error: "Requirement not found" }); return; }
-  const updated = await prisma.claimEvidenceRequirement.update({
-    where: { id: req0.id },
-    data: {
-      status: "not_applicable",
-      verifiedAt: null,
-      verifiedBy: null,
-      ...(typeof req.body?.reviewNotes === "string" ? { reviewNotes: req.body.reviewNotes.slice(0, 5000) } : {}),
-    },
+  const claimId = res.locals.claim.id;
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.claimEvidenceRequirement.update({
+      where: { id: req0.id },
+      data: {
+        status: "not_applicable",
+        verifiedAt: null,
+        verifiedBy: null,
+        ...(typeof req.body?.reviewNotes === "string" ? { reviewNotes: req.body.reviewNotes.slice(0, 5000) } : {}),
+      },
+    });
+    const audit = await createEvidenceEvent(tx, claimId, `Evidence marked not applicable: ${row.title}`, { evidenceId: row.id });
+    await maybeEmitAllVerified(tx, claimId, audit.id);
+    return row;
   });
-  await event(res.locals.claim.id, `Evidence marked not applicable: ${updated.title}`, { evidenceId: updated.id });
-  await maybeEmitAllVerified(res.locals.claim.id, updated.id);
-  scheduleReadinessReassessment(res.locals.claim.id, "evidence.not_applicable");
+  scheduleReadinessReassessment(claimId, "evidence.not_applicable");
   res.json(updated);
 }, "Failed to mark evidence not applicable"));
 

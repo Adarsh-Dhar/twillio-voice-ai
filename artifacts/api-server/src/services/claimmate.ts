@@ -14,10 +14,13 @@ Do not say a rejection is unlawful or that an appeal will succeed. Return JSON o
 "differences":[string],
 "questionsForInsurer":[string],
 "appealDraft":string|null,
-"facts":[{"key":string,"value":string|number|boolean|null,"file":string,"page":number|null,"quote":string,"confidence":number}],
+"facts":[{"key":string,"value":string|number|boolean|null,"currency":string|null,"file":string,"page":number|null,"quote":string,"confidence":number}],
 "nextSteps":[string]}
 Use null or [] when the documents do not say. Write appealDraft only if something was rejected or underpaid, with [brackets] for unknown facts.
-facts are traceable candidates: each needs the file name, page and an exact quote copied verbatim from that page.`;
+facts are traceable candidates: each needs the file name, page and an exact quote copied verbatim from that page. ` +
+`For monetary facts use canonical keys "hospital_bill_total" and "claim_total" (never line items), a plain numeric ` +
+`value without symbols or grouping, and an ISO 4217 currency code (e.g. "INR") only when the document states it — ` +
+`otherwise null. Never infer a currency.`;
 
 export interface ClaimAnalysis {
   summary: string;
@@ -31,7 +34,7 @@ export interface ClaimAnalysis {
   differences: string[];
   questionsForInsurer: string[];
   appealDraft: string | null;
-  facts?: { key?: unknown; value?: unknown; file?: unknown; page?: unknown; quote?: unknown; confidence?: unknown }[];
+  facts?: { key?: unknown; value?: unknown; currency?: unknown; file?: unknown; page?: unknown; quote?: unknown; confidence?: unknown }[];
   nextSteps: string[];
 }
 

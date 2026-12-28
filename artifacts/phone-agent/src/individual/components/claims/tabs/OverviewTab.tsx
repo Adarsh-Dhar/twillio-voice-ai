@@ -36,6 +36,7 @@ export function OverviewTab({ claim, analysis, send, busy }: {
   const [language, setLanguage] = useState('auto');
   const [ivr, setIvr] = useState('');
   const [edits, setEdits] = useState<Record<string, string>>({});
+  const [milestones, setMilestones] = useState<Record<string, { preAuthorization?: boolean; treatmentCompleted?: boolean }>>({});
 
   return (
     <div>
@@ -94,6 +95,40 @@ export function OverviewTab({ claim, analysis, send, busy }: {
           {e.type === 'update' && (e.data.confirmed ? <p className="text-xs">Confirmed by you</p> : (
             <div className="mt-1 rounded-xl border border-card-border p-3">
               <p className="text-xs">AI-extracted. Check against the transcript and correct before applying. Blank fields are left unchanged.</p>
+              {(e.data.cashlessMilestones?.preAuthorization || e.data.cashlessMilestones?.treatmentCompleted) && (
+                <div className="mt-2 rounded-lg bg-muted/50 p-2">
+                  <p className="text-xs font-semibold">Call milestones — confirm only what was actually stated:</p>
+                  {e.data.cashlessMilestones?.preAuthorization && (
+                    <label className="mt-1 flex items-start gap-2 text-xs">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={!!milestones[e.id]?.preAuthorization}
+                        onChange={(ev) => setMilestones({ ...milestones, [e.id]: { ...milestones[e.id], preAuthorization: ev.target.checked } })}
+                      />
+                      <span>
+                        Pre-authorization {e.data.cashlessMilestones.preAuthorization.status ?? 'mentioned'}
+                        {e.data.cashlessMilestones.preAuthorization.reference ? ` · ref ${e.data.cashlessMilestones.preAuthorization.reference}` : ''}
+                        {e.data.cashlessMilestones.preAuthorization.sourceQuote ? ` — “${e.data.cashlessMilestones.preAuthorization.sourceQuote}”` : ''}
+                      </span>
+                    </label>
+                  )}
+                  {e.data.cashlessMilestones?.treatmentCompleted && (
+                    <label className="mt-1 flex items-start gap-2 text-xs">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={!!milestones[e.id]?.treatmentCompleted}
+                        onChange={(ev) => setMilestones({ ...milestones, [e.id]: { ...milestones[e.id], treatmentCompleted: ev.target.checked } })}
+                      />
+                      <span>
+                        Treatment completed
+                        {e.data.cashlessMilestones.treatmentCompleted.sourceQuote ? ` — “${e.data.cashlessMilestones.treatmentCompleted.sourceQuote}”` : ''}
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
               {UPDATE_FIELDS.map((k) => {
                 const value = edits[e.id + k] ?? [].concat(e.data[k] ?? []).join(', ');
                 const change = (v: string) => setEdits({ ...edits, [e.id + k]: v });
@@ -108,8 +143,12 @@ export function OverviewTab({ claim, analysis, send, busy }: {
                   </label>
                 );
               })}
-              <button className={`mt-2 ${button}`} disabled={busy} onClick={() => send(`/events/${e.id}/confirm`, 'POST', Object.fromEntries(
-                UPDATE_FIELDS.map((k) => [k, edits[e.id + k] ?? [].concat(e.data[k] ?? []).join(', ')]).filter(([, v]) => v)))}>Confirm and apply</button>
+              <button className={`mt-2 ${button}`} disabled={busy} onClick={() => send(`/events/${e.id}/confirm`, 'POST', {
+                ...Object.fromEntries(
+                  UPDATE_FIELDS.map((k) => [k, edits[e.id + k] ?? [].concat(e.data[k] ?? []).join(', ')]).filter(([, v]) => v)),
+                ...(milestones[e.id]?.preAuthorization ? { confirmPreAuthorization: true } : {}),
+                ...(milestones[e.id]?.treatmentCompleted ? { confirmTreatmentCompleted: true } : {}),
+              })}>Confirm and apply</button>
             </div>
           ))}
         </div>

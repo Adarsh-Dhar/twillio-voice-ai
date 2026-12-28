@@ -9,7 +9,7 @@ export const CLAIM_STATUSES = [
   "submitted", "under_review", "additional_info_requested",
   "approved", "partially_approved", "rejected",
   "dispute", "appeal_prepared", "appeal_submitted",
-  "resolved", "closed",
+  "resolved", "paid", "closed",
 ] as const;
 export type ClaimStatus = (typeof CLAIM_STATUSES)[number];
 
@@ -29,17 +29,21 @@ export const TRANSITIONS: Transition[] = [
   { from: ["review"], to: "awaiting_documents", sources: ["system"], description: "Blocking evidence requirements found" },
   { from: ["review", "awaiting_documents"], to: "ready_for_submission", sources: ["system", "user"], description: "No blockers remain" },
   { from: ["ready_for_submission", "awaiting_documents"], to: "submitted", sources: ["user", "verified", "integration"], description: "Claim submitted to insurer" },
-  { from: ["submitted"], to: "under_review", sources: ["verified", "integration", "system"], description: "Insurer acknowledged / under review" },
+  { from: ["submitted"], to: "under_review", sources: ["verified", "integration", "system", "user"], description: "Insurer acknowledged / under review" },
   { from: ["under_review"], to: "additional_info_requested", sources: ["verified", "integration"], description: "Insurer requested more information" },
   { from: ["additional_info_requested", "under_review"], to: "under_review", sources: ["system"], description: "Additional information provided" },
-  { from: ["under_review"], to: "approved", sources: ["verified", "user"], description: "Insurer approved (requires verified evidence or user confirmation)" },
-  { from: ["under_review"], to: "partially_approved", sources: ["verified", "user"], description: "Insurer partially approved" },
-  { from: ["under_review"], to: "rejected", sources: ["verified", "user"], description: "Insurer rejected" },
+  { from: ["under_review", "submitted"], to: "approved", sources: ["verified", "user"], description: "Insurer approved (requires verified evidence or user confirmation)" },
+  { from: ["under_review", "submitted"], to: "partially_approved", sources: ["verified", "user"], description: "Insurer partially approved" },
+  { from: ["under_review", "submitted"], to: "rejected", sources: ["verified", "user"], description: "Insurer rejected" },
+  // Actual payment is distinct from a settlement offer — only a confirmed
+  // payment (verified integration or explicit policyholder confirmation)
+  // may move the claim to paid.
+  { from: ["approved", "partially_approved", "resolved"], to: "paid", sources: ["verified", "user", "integration"], description: "Payment confirmed received" },
   { from: ["approved", "partially_approved", "rejected"], to: "dispute", sources: ["user", "system"], description: "Dispute opened" },
   { from: ["dispute"], to: "appeal_prepared", sources: ["user", "system"], description: "Appeal draft prepared" },
   { from: ["appeal_prepared"], to: "appeal_submitted", sources: ["user", "verified"], description: "Appeal submitted" },
   { from: ["appeal_submitted", "dispute"], to: "resolved", sources: ["verified", "user"], description: "Dispute resolved" },
-  { from: ["resolved", "approved"], to: "closed", sources: ["user"], description: "Claim closed by policyholder" },
+  { from: ["resolved", "approved", "paid", "rejected"], to: "closed", sources: ["user"], description: "Claim closed by policyholder" },
 ];
 
 export interface TransitionResult {

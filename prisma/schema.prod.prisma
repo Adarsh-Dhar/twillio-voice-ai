@@ -757,6 +757,7 @@ model ExtractedFact {
   sourcePage         Int?
   sourceQuote        String?
   dedupeKey          String?  @unique
+  currency           String?  // ISO 4217 code for monetary facts — null when ambiguous
 
   confidence         Float?
   verificationStatus String   @default("unverified")

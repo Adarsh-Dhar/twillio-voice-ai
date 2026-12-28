@@ -14,6 +14,30 @@ Code-only work stops here. Everything below needs your machine, credentials or a
 | Settlement version concurrency regression (`settlementConcurrency.test.ts`) | passed |
 | Policy document search (`claimCopilotPolicySearch.test.ts`) | passed |
 
+## Already run (Mac, 2026-12-28, live Postgres on :5435 — ClaimMate integration pass)
+| Check | Result |
+|---|---|
+| `pnpm exec prisma validate --schema prisma/schema.prisma` | passed |
+| `pnpm exec prisma migrate deploy` (dev DB) | passed — incl. `20261231_extracted_fact_currency` (`ExtractedFact.currency` TEXT, nullable; existing rows preserved) |
+| `pnpm exec prisma db push` (test DB `phone_agent_test`) | passed — test DB had no `_prisma_migrations` history, schema synced directly |
+| `pnpm --filter @workspace/api-server typecheck` | passed, no errors |
+| `pnpm --filter @workspace/api-server build` | passed (esbuild bundle) |
+| `pnpm --filter @workspace/phone-agent typecheck` | passed, no errors |
+| `pnpm --filter @workspace/phone-agent build` | passed (Vite, 1768 modules) |
+| `pnpm --filter @workspace/api-server test` | **368 passed / 0 failed** (65 files, ~26s) |
+
+New regression coverage added this pass (all passing):
+- `slaWorker.test.ts`, `workflowSLAWorker.test.ts` — breach notification + ClaimEvent + outbox rows commit atomically with the SLA breach; escalation prep only after commit
+- `workflowRetry.test.ts` — `markFailed` uses the already-incremented `attempts`, `MAX_ATTEMPTS` exhaustion and backoff correct
+- `workflowReadinessGate.test.ts` — readiness gate blocks advancement until a completed assessment exists
+- `readinessFalsePositives.test.ts` — empty evidence checklist → `needs_review`; uploaded vs verified evidence kept separate; `payment_proof_expected` differs cashless vs reimbursement; no filename matching counts as verified
+- `readinessCurrency.test.ts` — Decimal-safe financial reconciliation, ISO 4217 currency on `ExtractedFact`, canonical totals only (no line-item comparison), missing/mismatched currency → `needs_review`
+- `cashlessWorkflowEvents.test.ts` — cashless milestone → workflow event mapping
+- `claimEvidenceWorkflowAtomicity.test.ts` — `evidence.all_verified` enqueued in the same transaction as the evidence update; outbox failure rolls back
+- `callWorkflowConfirmation.test.ts` — confirmed call milestones emit `insurer.decision` / `insurer.acknowledged` / `settlement.received` / `preauth.received` / `treatment.completed` with deterministic idempotency keys; AI proposals alone never emit; non-insurer calls cannot emit insurer events
+- `adminIntegrations.test.ts` — `PATCH /admin/integrations/:id` rejects credential changes, smuggled secrets, invalid adapter/type/environment/capabilities; `GET /:id` never exposes credential references; audit recorded
+- `adminBenchmarks.test.ts` — imports land `pending_review`; official approval requires sourceUrl/license/methodology; reject/retire audited
+
 ## NOT RUN (still needs manual verification)
 - Notification inbox in a real browser (persistent retrieval, unread counter, mark read/all read, refresh on new events)
 - Full claim journey end-to-end: policy upload → evidence extraction → claim creation → insurer call → action generation → reminder → settlement analysis → appeal

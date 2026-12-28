@@ -1,3 +1,4 @@
+import Decimal from "decimal.js";
 import {
   fileTypes,
   type ClaimSnapshot,
@@ -31,6 +32,23 @@ function ev(
 // Uploaded is NOT done — it still needs human/automated verification.
 const EVIDENCE_NEEDS_REVIEW = new Set(["uploaded"]);
 const EVIDENCE_OUTSTANDING = new Set(["missing", "requested", "rejected"]);
+
+/**
+ * Parse a canonical money string into Decimal. The extraction layer stores
+ * canonical numeric strings (no symbols or locale grouping); anything else
+ * returns null rather than being guessed.
+ */
+function parseCanonicalMoney(value: string | null): Decimal | null {
+  if (!value) return null;
+  const normalized = value.trim();
+  if (!/^-?\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
+  try {
+    const amount = new Decimal(normalized);
+    return amount.isFinite() ? amount : null;
+  } catch {
+    return null;
+  }
+}
 
 export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): CheckResult {
   const { claim, policy, files, evidence, facts } = snap;
@@ -87,11 +105,17 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
         files.length > 0 ? `${files.length} document(s) on file.` : "No documents uploaded for this claim.");
 
     case "evidence_requirements_met": {
+      // An empty checklist is NOT a passed checklist — readiness cannot be
+      // confirmed until the applicable requirements are established.
+      if (evidence.length === 0) {
+        return ev(req, "needs_review",
+          "No evidence requirements have been defined for this claim. Readiness cannot be confirmed until the applicable requirements are established.");
+      }
       const outstanding = evidence.filter((e) => EVIDENCE_OUTSTANDING.has(e.status));
       const unverified = evidence.filter((e) => EVIDENCE_NEEDS_REVIEW.has(e.status));
       const rejected = evidence.filter((e) => e.status === "rejected");
       if (outstanding.length === 0 && unverified.length === 0) {
-        return ev(req, "passed", evidence.length ? "All evidence requirements are satisfied." : "No evidence requirements defined yet.");
+        return ev(req, "passed", "All evidence requirements are satisfied.");
       }
       if (outstanding.length === 0) {
         return ev(req, "needs_review",
@@ -133,35 +157,55 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
         `${facts.length} fact(s) extracted from documents.`);
 
     case "amounts_consistent": {
-      // Only verified facts may drive the authoritative consistency check.
-      const verifiedAmounts = facts
-        .filter((f) => /amount|total|claimed|bill|sum/i.test(f.factKey) && f.verificationStatus === "verified")
-        .map((f) => Number(String(f.normalizedValue).replace(/[,%\s]/g, "")))
-        .filter((n) => Number.isFinite(n));
-      if (verifiedAmounts.length === 0) {
+      if (!policy?.currency) {
         return ev(req, "needs_review",
-          "No verified amount facts — consistency cannot be authoritatively checked. AI-extracted amounts are candidates only.");
+          "No policy currency is available. Financial consistency cannot be established.");
       }
-      if (claim.claimAmount) {
-        const claimed = Number(claim.claimAmount.replace(/[,%\s]/g, ""));
-        if (Number.isFinite(claimed)) {
-          // Reconcile against verified totals: consistent when the claimed
-          // amount matches at least one verified total within tolerance.
-          const TOLERANCE = 0.02;
-          const matched = verifiedAmounts.some((v) => Math.abs(v - claimed) / Math.max(claimed, 1) <= TOLERANCE);
-          const divergent = verifiedAmounts.filter((v) => Math.abs(v - claimed) / Math.max(claimed, 1) > 0.2);
-          if (matched) {
-            return ev(req, "passed", "Claim amount reconciles with a verified document total.",
-              { sourceReferences: [{ claimAmount: claim.claimAmount, verifiedTotals: verifiedAmounts }] });
-          }
-          return ev(req, divergent.length === verifiedAmounts.length ? "warning" : "needs_review",
-            divergent.length === verifiedAmounts.length
-              ? `Claimed amount (${claimed}) diverges >20% from all ${verifiedAmounts.length} verified total(s).`
-              : `Claimed amount (${claimed}) does not exactly match verified totals ${JSON.stringify(verifiedAmounts)} — manual reconciliation advised.`,
-            { sourceReferences: [{ claimAmount: claim.claimAmount, verifiedTotals: verifiedAmounts, currency: policy?.currency ?? null }] });
-        }
+      const expectedCurrency = policy.currency.toUpperCase();
+
+      // Compare only document totals, not individual bill items, deposits,
+      // co-payments or settlement deductions.
+      const totalKeys = new Set(["hospital_bill_total", "claim_total"]);
+      const amountFacts = facts.filter(
+        (f) => totalKeys.has(f.factKey) && f.verificationStatus === "verified",
+      );
+      if (amountFacts.length === 0) {
+        return ev(req, "needs_review",
+          "No verified hospital-bill or claim-total facts are available.");
       }
-      return ev(req, "needs_review", "Claim amount missing or unparseable — cannot reconcile against verified totals.");
+      const currencyMismatch = amountFacts.filter(
+        (f) => !f.currency || f.currency.toUpperCase() !== expectedCurrency,
+      );
+      if (currencyMismatch.length > 0) {
+        return ev(req, "needs_review",
+          "Verified monetary facts contain missing or mismatched currencies. Manual reconciliation is required.");
+      }
+      const parsed = amountFacts
+        .map((f) => ({ value: parseCanonicalMoney(f.normalizedValue), factKey: f.factKey }))
+        .filter((f): f is { value: Decimal; factKey: string } => f.value !== null);
+      if (parsed.length === 0) {
+        return ev(req, "needs_review",
+          "Verified monetary values could not be parsed safely.");
+      }
+      const claimed = parseCanonicalMoney(claim.claimAmount);
+      if (!claimed || claimed.lte(0)) {
+        return ev(req, "needs_review", "Claim amount is missing or invalid.");
+      }
+      // Relative tolerance for rounding and minor representation differences.
+      const tolerance = claimed.abs().mul("0.02");
+      const matched = parsed.some((item) => item.value.minus(claimed).abs().lte(tolerance));
+      const refs = parsed.map((item) => ({
+        factKey: item.factKey,
+        amount: item.value.toFixed(2),
+        currency: expectedCurrency,
+      }));
+      if (matched) {
+        return ev(req, "passed", "Claim amount reconciles with a verified document total.",
+          { sourceReferences: refs });
+      }
+      return ev(req, "needs_review",
+        "Verified financial totals do not reconcile with the claimed amount. Manual reconciliation is required.",
+        { sourceReferences: refs });
     }
 
     case "deadlines_identified": {

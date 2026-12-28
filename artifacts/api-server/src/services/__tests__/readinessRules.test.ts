@@ -108,14 +108,14 @@ describe("readiness requirements", () => {
     expect(verified.status).toBe("passed");
   });
 
-  it("amounts_consistent only trusts verified facts", () => {
+  it("amounts_consistent only trusts verified canonical totals in the policy currency", () => {
     const unverified = evaluateRequirement(req("amounts_consistent"), snap({
-      facts: [{ factKey: "total_amount", normalizedValue: "99999", verificationStatus: "unverified" }],
+      facts: [{ factKey: "hospital_bill_total", normalizedValue: "99999", verificationStatus: "unverified", currency: "INR" }],
     }));
     expect(unverified.status).toBe("needs_review");
     const verifiedMatch = evaluateRequirement(req("amounts_consistent"), snap({
       claim: { claimAmount: "50000" },
-      facts: [{ factKey: "total_bill_amount", normalizedValue: "50000", verificationStatus: "verified" }],
+      facts: [{ factKey: "hospital_bill_total", normalizedValue: "50000", verificationStatus: "verified", currency: "INR" }],
     }));
     expect(verifiedMatch.status).toBe("passed");
   });

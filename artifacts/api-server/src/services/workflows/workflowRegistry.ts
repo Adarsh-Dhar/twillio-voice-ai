@@ -3,7 +3,11 @@ import { prisma } from "@workspace/db-prisma";
 /**
  * Built-in workflow definitions. Different claim types follow different
  * processes — cashless has pre-authorization, reimbursement doesn't.
- * Definitions are seeded idempotently; custom templates can be added via DB.
+ *
+ * Definitions are versioned: when the canonical step sequence changes, a NEW
+ * WorkflowDefinition version is published and superseded versions are retired.
+ * Existing workflow instances keep pointing at the definition they were
+ * created with — published definitions are never mutated in place.
  */
 
 interface StepSeed {
@@ -18,9 +22,10 @@ const REIMBURSEMENT_STEPS: StepSeed[] = [
   { stepCode: "readiness", name: "Readiness assessment", triggerType: "readiness.completed", slaHours: 24 },
   { stepCode: "document_collection", name: "Document collection", triggerType: "evidence.all_verified", slaHours: 168 },
   { stepCode: "submission_prep", name: "Submission preparation", triggerType: "claim.submitted", slaHours: 72 },
-  { stepCode: "insurer_review", name: "Insurer review", triggerType: "insurer.decision", slaHours: 720 },
-  { stepCode: "decision", name: "Decision & settlement", triggerType: "settlement.received", slaHours: null },
-  { stepCode: "resolution", name: "Resolution & closure", triggerType: "claim.closed", slaHours: null },
+  { stepCode: "insurer_acknowledgement", name: "Insurer acknowledgement", triggerType: "insurer.acknowledged", slaHours: 24 },
+  { stepCode: "insurer_decision", name: "Insurer decision", triggerType: "insurer.decision", slaHours: 720 },
+  { stepCode: "settlement", name: "Settlement", triggerType: "settlement.received", slaHours: null },
+  { stepCode: "resolution", name: "Resolution and closure", triggerType: "claim.closed", slaHours: null },
 ];
 
 const CASHLESS_STEPS: StepSeed[] = [
@@ -28,29 +33,54 @@ const CASHLESS_STEPS: StepSeed[] = [
   { stepCode: "pre_authorization", name: "Pre-authorization", triggerType: "preauth.received", slaHours: 24 },
   { stepCode: "treatment", name: "Treatment & documentation", triggerType: "treatment.completed", slaHours: null },
   { stepCode: "submission", name: "Claim submission", triggerType: "claim.submitted", slaHours: 72 },
-  { stepCode: "settlement", name: "Settlement", triggerType: "settlement.received", slaHours: 720 },
-  { stepCode: "resolution", name: "Resolution & closure", triggerType: "claim.closed", slaHours: null },
+  { stepCode: "insurer_acknowledgement", name: "Insurer acknowledgement", triggerType: "insurer.acknowledged", slaHours: 24 },
+  { stepCode: "insurer_decision", name: "Insurer decision", triggerType: "insurer.decision", slaHours: 720 },
+  { stepCode: "settlement", name: "Settlement", triggerType: "settlement.received", slaHours: null },
+  { stepCode: "resolution", name: "Resolution and closure", triggerType: "claim.closed", slaHours: null },
 ];
 
-export async function seedWorkflowDefinitions() {
-  const defs = [
-    { name: "Reimbursement claim", claimType: "reimbursement", steps: REIMBURSEMENT_STEPS },
-    { name: "Cashless claim", claimType: "cashless", steps: CASHLESS_STEPS },
-    { name: "Generic claim", claimType: "generic", steps: REIMBURSEMENT_STEPS },
-  ];
-  for (const def of defs) {
-    const existing = await prisma.workflowDefinition.findFirst({
-      where: { claimType: def.claimType, status: "active" },
-    });
-    if (existing) continue;
-    await prisma.workflowDefinition.create({
+function sameSequence(
+  defSteps: { stepCode: string; sequence: number; triggerType: string | null; slaHours: number | null }[],
+  steps: StepSeed[],
+) {
+  const ordered = [...defSteps].sort((a, b) => a.sequence - b.sequence);
+  if (ordered.length !== steps.length) return false;
+  return steps.every((s, i) => {
+    const row = ordered[i];
+    return row.stepCode === s.stepCode && row.triggerType === s.triggerType && row.slaHours === s.slaHours;
+  });
+}
+
+/**
+ * Ensure an active definition matching `steps` exists for `claimType`.
+ * If active built-in definitions carry an older sequence, they are retired
+ * and a new version is published. Insurer-specific definitions are untouched.
+ */
+async function ensureDefinition(name: string, claimType: string, steps: StepSeed[]) {
+  const active = await prisma.workflowDefinition.findMany({
+    where: { claimType, status: "active", insurerId: null },
+    include: { steps: true },
+  });
+  if (active.some((d) => sameSequence(d.steps, steps))) return;
+
+  const max = await prisma.workflowDefinition.aggregate({
+    where: { claimType },
+    _max: { version: true },
+  });
+  const version = (max._max.version ?? 0) + 1;
+
+  await prisma.$transaction(async (tx) => {
+    for (const d of active) {
+      await tx.workflowDefinition.update({ where: { id: d.id }, data: { status: "retired" } });
+    }
+    await tx.workflowDefinition.create({
       data: {
-        name: def.name,
-        claimType: def.claimType,
-        version: 1,
+        name,
+        claimType,
+        version,
         status: "active",
         steps: {
-          create: def.steps.map((s, i) => ({
+          create: steps.map((s, i) => ({
             stepCode: s.stepCode,
             name: s.name,
             sequence: i + 1,
@@ -60,7 +90,13 @@ export async function seedWorkflowDefinitions() {
         },
       },
     });
-  }
+  });
+}
+
+export async function seedWorkflowDefinitions() {
+  await ensureDefinition("Reimbursement claim", "reimbursement", REIMBURSEMENT_STEPS);
+  await ensureDefinition("Cashless claim", "cashless", CASHLESS_STEPS);
+  await ensureDefinition("Generic claim", "generic", REIMBURSEMENT_STEPS);
 }
 
 /** Pick the best definition for a claim. */

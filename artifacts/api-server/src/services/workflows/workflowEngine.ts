@@ -148,6 +148,15 @@ export async function processWorkflowEvent(event: WorkflowEvent) {
     const activeStep = ordered.find((s) => s.status === "active");
     if (!activeStep) return instance;
 
+    // An unsuccessful readiness assessment must not advance the workflow —
+    // the readiness step stays active until a later assessment returns ready.
+    if (
+      event.type === "readiness.completed" &&
+      event.data?.readinessStatus !== "ready"
+    ) {
+      return instance;
+    }
+
     const defStep = defByCode.get(activeStep.stepCode);
     const triggerMatch = defStep?.triggerType === event.type;
     const hasTrigger = typeof defStep?.triggerType === "string" && defStep.triggerType.length > 0;
@@ -205,33 +214,75 @@ export async function processWorkflowEvent(event: WorkflowEvent) {
       data: { source: "workflow_engine", event: event.type, step: activeStep.stepCode },
     }, tx).catch(() => {});
 
-    await maybeTransitionClaimStatus(tx, event.claimId, activeStep.stepCode, event.source ?? "system");
+    await maybeTransitionClaimStatus(tx, event.claimId, activeStep.stepCode, event);
     return tx.workflowInstance.findUnique({ where: { id: instance.id }, include: { steps: true } });
   });
 }
 
-/** Map completed workflow steps to claim status transitions. */
-async function maybeTransitionClaimStatus(tx: Tx, claimId: string, stepCode: string, source: string) {
-  const mapping: Record<string, { to: string; description: string }> = {
-    intake: { to: "readiness", description: "Claim entered readiness" },
-    readiness: { to: "review", description: "Readiness assessed" },
-    document_collection: { to: "ready_for_submission", description: "Documents verified" },
-    submission_prep: { to: "submitted", description: "Claim submitted" },
-    insurer_review: { to: "under_review", description: "Under insurer review" },
-    decision: { to: "resolved", description: "Decision received" },
-    resolution: { to: "closed", description: "Claim closed" },
-    settlement: { to: "resolved", description: "Settlement received" },
-  };
-  const m = mapping[stepCode];
-  if (!m) return;
+/**
+ * Map workflow progress to claim status transitions.
+ *
+ * Event-driven mappings take precedence and use only validated payload
+ * fields produced by trusted backend services — never request bodies:
+ *   insurer.acknowledged → under_review
+ *   insurer.decision     → approved | partially_approved | rejected
+ *   settlement.received  → paid ONLY when paymentConfirmed === true
+ *   claim.closed         → closed
+ *   claim.submitted      → submitted
+ * A settlement offer alone never marks the claim paid or resolved.
+ */
+async function maybeTransitionClaimStatus(tx: Tx, claimId: string, stepCode: string, event: WorkflowEvent) {
+  let target: string | null = null;
+  let description = "";
+  switch (event.type) {
+    case "insurer.acknowledged":
+      target = "under_review";
+      description = "Insurer acknowledged the claim";
+      break;
+    case "insurer.decision": {
+      const d = event.data?.decision;
+      if (d === "approved" || d === "partially_approved" || d === "rejected") {
+        target = d;
+        description = `Insurer decision: ${d}`;
+      }
+      break;
+    }
+    case "settlement.received":
+      if (event.data?.paymentConfirmed === true) {
+        target = "paid";
+        description = "Payment confirmed received";
+      }
+      break;
+    case "claim.closed":
+      target = "closed";
+      description = "Claim closed";
+      break;
+    case "claim.submitted":
+      target = "submitted";
+      description = "Claim submitted";
+      break;
+    default: {
+      // Step-based fallback for events without a dedicated status mapping.
+      const mapping: Record<string, { to: string; description: string }> = {
+        intake: { to: "readiness", description: "Claim entered readiness" },
+        readiness: { to: "review", description: "Readiness assessed" },
+        document_collection: { to: "ready_for_submission", description: "Documents verified" },
+        submission_prep: { to: "submitted", description: "Claim submitted" },
+        resolution: { to: "closed", description: "Claim closed" },
+      };
+      const m = mapping[stepCode];
+      if (m) { target = m.to; description = m.description; }
+    }
+  }
+  if (!target) return;
   const claim = await tx.claim.findUnique({ where: { id: claimId }, select: { status: true } });
   if (!claim) return;
-  const result = canTransition(claim.status, m.to, source);
+  const result = canTransition(claim.status, target, event.source ?? "system");
   if (!result.allowed) return;
-  await tx.claim.update({ where: { id: claimId }, data: { status: m.to } });
+  await tx.claim.update({ where: { id: claimId }, data: { status: target } });
   await recordClaimEvent({
     claimId, type: "status_change",
-    summary: `Status: ${claim.status} → ${m.to}`,
-    data: { source: "workflow_engine", stepCode, transition: m.description },
+    summary: `Status: ${claim.status} → ${target}`,
+    data: { source: "workflow_engine", stepCode, event: event.type, transition: description },
   }, tx).catch(() => {});
 }

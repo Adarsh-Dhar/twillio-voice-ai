@@ -5,6 +5,7 @@ import {
   listIntegrations,
   getIntegration,
   updateIntegrationStatus,
+  updateIntegrationConfiguration,
   supportedAdapterKeys,
 } from "../services/integrations/integrationManager";
 import { recordAdminAudit } from "../lib/adminAudit";
@@ -56,6 +57,47 @@ router.get("/:id", asyncHandler(async (req, res) => {
     })),
   });
 }, "Failed to load integration"));
+
+/**
+ * Update non-secret configuration only. Credential rotation is deliberately
+ * NOT accepted here — it must go through a separate protected operation.
+ */
+router.patch("/:id", asyncHandler(async (req, res) => {
+  // Reject any attempt to smuggle credential changes through this endpoint.
+  if (
+    req.body?.credentialReference !== undefined ||
+    req.body?.credentialType !== undefined ||
+    req.body?.credentials !== undefined
+  ) {
+    res.status(400).json({ error: "Credentials cannot be changed via this endpoint — use the credential rotation flow" });
+    return;
+  }
+  try {
+    const integration = await updateIntegrationConfiguration(String(req.params.id), {
+      insurerDirectoryId: req.body?.insurerDirectoryId === undefined ? undefined : (req.body.insurerDirectoryId === null ? null : String(req.body.insurerDirectoryId)),
+      integrationType: req.body?.integrationType === undefined ? undefined : String(req.body.integrationType),
+      adapterKey: req.body?.adapterKey === undefined ? undefined : String(req.body.adapterKey),
+      environment: req.body?.environment === undefined ? undefined : String(req.body.environment),
+      capabilities: req.body?.capabilities && typeof req.body.capabilities === "object" ? req.body.capabilities : undefined,
+      configuration: req.body?.configuration === undefined ? undefined : (req.body.configuration === null ? null : (typeof req.body.configuration === "object" ? req.body.configuration : undefined)),
+    });
+    await recordAdminAudit({
+      actorId: req.userId ?? "unknown", action: "integration.update",
+      targetType: "InsurerIntegration", targetId: integration.id,
+      detail: {
+        adapterKey: integration.adapterKey,
+        integrationType: integration.integrationType,
+        environment: integration.environment,
+      },
+    }).catch(() => {});
+    // InsurerIntegration carries no secret material — credentials live in the
+    // separate IntegrationCredential model and are never returned here.
+    res.json(integration);
+  } catch (err) {
+    const msg = (err as Error).message;
+    res.status(msg === "Integration not found" || msg === "insurerDirectoryId not found" ? 404 : 400).json({ error: msg });
+  }
+}, "Failed to update integration"));
 
 router.patch("/:id/status", asyncHandler(async (req, res) => {
   try {

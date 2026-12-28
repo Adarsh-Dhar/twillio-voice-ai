@@ -6,6 +6,8 @@ import { InsurersAdminPage } from './InsurersAdminPage';
 import { ReadinessTemplatesAdminPage } from './ReadinessTemplatesAdminPage';
 import { WorkflowsAdminPage } from './WorkflowsAdminPage';
 import { IntegrationMonitoringAdminPage } from './IntegrationMonitoringAdminPage';
+import { IntegrationsAdminPage } from './IntegrationsAdminPage';
+import { BenchmarkManagementAdminPage } from './BenchmarkManagementAdminPage';
 
 const NAV = [
   { path: '/admin', label: 'Overview' },
@@ -13,6 +15,8 @@ const NAV = [
   { path: '/admin/readiness-templates', label: 'Readiness templates' },
   { path: '/admin/workflows', label: 'Workflows' },
   { path: '/admin/integration-monitoring', label: 'Integration monitoring' },
+  { path: '/admin/integrations', label: 'Integrations' },
+  { path: '/admin/benchmarks', label: 'Benchmarks' },
 ];
 
 export function AdminApp() {
@@ -56,6 +60,8 @@ export function AdminApp() {
           <Route path="/admin/readiness-templates" component={ReadinessTemplatesAdminPage} />
           <Route path="/admin/workflows" component={WorkflowsAdminPage} />
           <Route path="/admin/integration-monitoring" component={IntegrationMonitoringAdminPage} />
+          <Route path="/admin/integrations" component={IntegrationsAdminPage} />
+          <Route path="/admin/benchmarks" component={BenchmarkManagementAdminPage} />
           <Route><Redirect to="/admin" /></Route>
         </Switch>
       </main>

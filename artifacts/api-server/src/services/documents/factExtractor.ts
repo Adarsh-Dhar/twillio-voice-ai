@@ -12,6 +12,7 @@ export interface RawFact {
   page?: unknown;
   quote?: unknown;
   confidence?: unknown;
+  currency?: unknown;
 }
 
 export interface FilePages {
@@ -25,6 +26,55 @@ const num = (v: unknown): number | null => {
   const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
   return Number.isFinite(n) ? n : null;
 };
+
+/** ISO 4217 alpha-3 currency code, or null when absent/ambiguous. */
+export function parseCurrency(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const c = v.trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(c) ? c : null;
+}
+
+/**
+ * Canonical fact keys for financial totals. Historical/AI aliases are
+ * normalized so equivalent totals share one key — readiness reconciliation
+ * only trusts these canonical totals, never line items.
+ */
+const FACT_KEY_ALIASES: Record<string, string> = {
+  hospital_bill_total: "hospital_bill_total",
+  bill_total: "hospital_bill_total",
+  total_bill: "hospital_bill_total",
+  total_bill_amount: "hospital_bill_total",
+  hospital_bill_amount: "hospital_bill_total",
+  claim_total: "claim_total",
+  claim_amount: "claim_total",
+  claimed_amount: "claim_total",
+  total_claim_amount: "claim_total",
+  claim_value: "claim_total",
+};
+
+export function normalizeFactKey(key: string): string {
+  const k = key.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return FACT_KEY_ALIASES[k] ?? key.trim().slice(0, 200);
+}
+
+const MONETARY_KEY = /total|amount|bill|sum|price|cost|fee|paid|claim/i;
+
+/**
+ * Canonical numeric string for monetary facts: strips currency symbols,
+ * grouping separators and locale prefixes ("Rs. 1,25,000" → "125000").
+ * Returns null when the value is not safely parseable — never guesses.
+ */
+export function normalizeMoneyValue(value: unknown): string | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : null;
+  }
+  if (typeof value !== "string") return null;
+  let s = value.trim().replace(/[₹$€£,\s]/g, "").replace(/^rs\.?/i, "");
+  // Multiple dots are grouping separators (e.g. "1.25.000" = 125000), never
+  // a decimal point — drop them all. A single dot is the decimal separator.
+  if ((s.match(/\./g) ?? []).length > 1) s = s.replace(/\./g, "");
+  return /^-?\d+(\.\d+)?$/.test(s) ? s : null;
+}
 
 /**
  * Persists AI-extracted fact candidates as ExtractedFact rows.
@@ -71,9 +121,13 @@ export async function persistExtractedFacts(opts: {
     if (!fileEntry) { skipped++; continue; }
 
     const value = raw?.value;
-    const factKey = key.slice(0, 200);
+    const factKey = normalizeFactKey(key);
+    // Monetary facts get a canonical numeric normalizedValue so downstream
+    // Decimal reconciliation never parses locale-formatted strings.
+    const money = MONETARY_KEY.test(factKey) ? normalizeMoneyValue(value) : null;
     const normalizedValue =
-      typeof value === "string" ? value.slice(0, 500) : value != null ? String(value).slice(0, 500) : null;
+      money ??
+      (typeof value === "string" ? value.slice(0, 500) : value != null ? String(value).slice(0, 500) : null);
     const dedupeKey = createHash("sha256")
       .update(
         [
@@ -92,6 +146,7 @@ export async function persistExtractedFacts(opts: {
       normalizedValue,
       sourcePage,
       sourceQuote: quote?.slice(0, 2000) ?? null,
+      currency: parseCurrency(raw?.currency),
       confidence: num(raw?.confidence),
       // An unverified re-extraction may promote itself, but must never downgrade
       // a verified fact — that is handled by the conditional update below.
