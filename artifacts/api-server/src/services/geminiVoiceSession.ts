@@ -1,7 +1,5 @@
 import { GoogleGenAI, Modality, Type } from "@google/genai";
 import { logger } from "../lib/logger";
-import { isTestMode } from "../lib/testMode";
-import { isCalendarTool } from "./callCalendarTools";
 import { handoffToolResponse } from "./handoff";
 
 const MODEL = process.env.GEMINI_LIVE_MODEL ?? "gemini-3.8-live";
@@ -9,44 +7,23 @@ const MODEL = process.env.GEMINI_LIVE_MODEL ?? "gemini-3.8-live";
 const LANGUAGE_CODE = process.env.GEMINI_LIVE_LANGUAGE_CODE;
 
 interface EndCallArgs {
-  outcome: "booked" | "rescheduled" | "cancelled" | "info_gathered" | "needs_user" | "failed";
+  outcome: "info_gathered" | "needs_user" | "failed";
   summary: string;
-  confirmedAt?: string;
   confirmationRef?: string;
-  followUps?: Array<{ kind: "bring"|"pay"|"submit"|"follow_up"; title: string; dueAt?: string; details?: string }>;
 }
+
+const text = { type: Type.STRING };
 
 const END_CALL = {
   name: "end_call",
-  description: "Ends the phone call right now. Say goodbye first, then call this once.",
+  description: "End the claim call. Say goodbye first, then call this once.",
   parameters: {
     type: Type.OBJECT,
     required: ["outcome", "summary"],
     properties: {
-      outcome: {
-        type: Type.STRING,
-        enum: ["booked", "rescheduled", "cancelled", "info_gathered", "needs_user", "failed"],
-      },
-      summary: { type: Type.STRING },
-      confirmedAt: {
-        type: Type.STRING,
-        description: "REQUIRED when outcome is booked or rescheduled: ISO date-time with the UTC offset of the confirmed slot",
-      },
-      confirmationRef: { type: Type.STRING },
-      followUps: {
-        type: Type.ARRAY,
-        description: "Things the OWNER must do or the BUSINESS promised, stated on this call. One entry each. Omit if none.",
-        items: {
-          type: Type.OBJECT,
-          required: ["kind", "title"],
-          properties: {
-            kind: { type: Type.STRING, enum: ["bring", "pay", "submit", "follow_up"] },
-            title: { type: Type.STRING },
-            dueAt: { type: Type.STRING, description: "ISO date-time with offset, or YYYY-MM-DD" },
-            details: { type: Type.STRING },
-          },
-        },
-      },
+      outcome: { type: Type.STRING, enum: ["info_gathered", "needs_user", "failed"] },
+      summary: text,
+      confirmationRef: text,
     },
   },
 };
@@ -54,7 +31,7 @@ const END_CALL = {
 const ASK_USER = {
   name: "ask_user",
   description:
-    "Ask your user a question you cannot answer. Say 'one moment please' first. Use before agreeing to any fee or deposit, or to a time you could not verify with check_availability. If the question is about a knowledge gap, provide a short snake_case knowledgeKey (3-41 characters, starts with a letter, only lowercase letters, numbers, and underscores).",
+    "Ask the policyholder a question you cannot answer from the claim facts. Say 'one moment please' first. If the question is about a knowledge gap, provide a short snake_case knowledgeKey (3-41 characters, starts with a letter, only lowercase letters, numbers, and underscores).",
   parameters: {
     type: Type.OBJECT,
     required: ["question"],
@@ -69,62 +46,15 @@ const ASK_USER = {
   },
 };
 
-const CHECK_AVAILABILITY = {
-  name: "check_availability",
-  description:
-    "Check whether your user is free at a time the other person just offered. Call this BEFORE agreeing to any specific day and time. Returns free true/false; when busy it returns alternatives you can offer instead. If it returns an error, retry once with a corrected startsAt, otherwise fall back to ask_user.",
-  parameters: {
-    type: Type.OBJECT,
-    required: ["startsAt"],
-    properties: {
-      startsAt: { type: Type.STRING, description: "Start of the offered slot: ISO 8601 date-time WITH the UTC offset, in the future" },
-      durationMin: { type: Type.NUMBER, description: "Length in minutes. Omit for a normal appointment (60)." },
-    },
-  },
-};
-
-const HOLD_SLOT = {
-  name: "hold_slot",
-  description:
-    "Tentatively reserve a slot on your user's calendar while you finish the call. Call it once check_availability says the time is free, then confirm the slot with the other person. Holds are released automatically if the call does not end booked.",
-  parameters: {
-    type: Type.OBJECT,
-    required: ["startsAt"],
-    properties: {
-      startsAt: { type: Type.STRING, description: "Start of the slot: ISO 8601 date-time WITH the UTC offset" },
-      durationMin: { type: Type.NUMBER },
-      label: { type: Type.STRING, description: "Short label, e.g. the business name and purpose" },
-    },
-  },
-};
-
-const CHECK_APPROVAL = {
-  name: "check_approval",
-  description:
-    "Check your user's standing rules BEFORE you agree to a time slot, a payment, fee or deposit, sharing personal details, or any commitment. Returns decision allow, deny, ask or handoff plus what to do next. Follow it exactly. If it returns an error, treat it as ask.",
-  parameters: {
-    type: Type.OBJECT,
-    required: ["category"],
-    properties: {
-      category: { type: Type.STRING, enum: ["scheduling", "money", "personal_info", "commitment", "other"] },
-      startsAt: { type: Type.STRING, description: "scheduling only: start of the offered slot, ISO 8601 WITH the UTC offset, in the future" },
-      durationMin: { type: Type.NUMBER, description: "scheduling only: length in minutes" },
-      amount: { type: Type.NUMBER, description: "money only: the amount being asked for" },
-      currency: { type: Type.STRING, description: "money only: 3-letter currency code, e.g. USD" },
-      description: { type: Type.STRING, description: "What exactly is being asked, in a few words (for personal_info say which detail)" },
-    },
-  },
-};
-
 const REQUEST_HUMAN_HANDOFF = {
   name: "request_human_handoff",
   description:
-    "Patch your user into this live call so they can speak to the other person directly. Use it when the stakes are high: a payment or commitment your rules send to your user, an identity check you cannot pass, or the other person insists on speaking with your user. Say 'one moment, I'm connecting [your user]' FIRST. Returns owner_joined (then stay silent) or owner_unavailable (then end the call with needs_user).",
+    "Patch the policyholder into this live call so they can speak to the insurer directly. Use it when the stakes are high: an identity check you cannot pass, a settlement decision only they can make, or the insurer insists on speaking with the policyholder. Say 'one moment, I'm connecting them' FIRST. Returns owner_joined (then stay silent) or owner_unavailable (then end the call with needs_user).",
   parameters: {
     type: Type.OBJECT,
     required: ["reason"],
     properties: {
-      reason: { type: Type.STRING, description: "One short sentence your user will read on their phone: why they are needed" },
+      reason: { type: Type.STRING, description: "One short sentence the policyholder will read on their phone: why they are needed" },
       summary: { type: Type.STRING, description: "Two sentences of context so they can pick up mid-conversation" },
     },
   },
@@ -143,24 +73,12 @@ const PRESS_KEYS = {
   parameters: { type: "OBJECT", properties: { digits: { type: "STRING", description: "Keys to press: 0-9, * or #" } }, required: ["digits"] },
 };
 
-const text = { type: Type.STRING };
-const CLAIM_TOOLS = [
-  { name: "end_call", description: "End the claim call. Say goodbye first, then call this once.",
-    parameters: { type: Type.OBJECT, required: ["outcome", "summary"], properties: { outcome: { type: Type.STRING, enum: ["info_gathered", "needs_user", "failed"] }, summary: text, confirmationRef: text } } },
-  { name: "ask_user", description: "Ask the policyholder for a claim fact or decision you do not have. Say 'one moment' first.",
-    parameters: { type: Type.OBJECT, required: ["question"], properties: { question: text } } },
-  { name: "request_human_handoff", description: "Bring the policyholder into this call, for identity checks or decisions only they can make.",
-    parameters: { type: Type.OBJECT, required: ["reason"], properties: { reason: text, summary: text } } },
-];
-
-/** Claim calls get no calendar, booking or approval tools. */
-export function toolsFor(claim: boolean, keypad: boolean) {
-  const base = claim ? CLAIM_TOOLS : [END_CALL, ASK_USER, CHECK_AVAILABILITY, HOLD_SLOT, CHECK_APPROVAL, REQUEST_HUMAN_HANDOFF];
-  return [...base, ...(keypad ? [PRESS_KEYS] : [])];
+/** ClaimMate calls get only claim tools: no calendar, booking or approval tools. */
+export function toolsFor(keypad: boolean) {
+  return [END_CALL, ASK_USER, REQUEST_HUMAN_HANDOFF, ...(keypad ? [PRESS_KEYS] : [])];
 }
 
 export async function openGeminiLiveSession(opts: {
-  claim?: boolean;
   /** Used only by the test-mode fake driver to address a session from /_test/gemini/:callId. */
   callId?: string;
   systemInstructionText: string;
@@ -168,8 +86,6 @@ export async function openGeminiLiveSession(opts: {
   onUserTurnText: (text: string) => void;
   onAgentTurnText: (text: string) => void;
   onAskUser?: (args: { question: string; knowledgeKey?: string; knowledgeCategory?: string }) => Promise<string>;
-  /** Runs check_availability / hold_slot. Must resolve (never reject) with the tool response. */
-  onToolCall?: (name: string, args: any) => Promise<unknown>;
   /** request_human_handoff. Resolves with the tool response; absent = handoff not supported here. */
   onHandoff?: (args: { reason: string; summary?: string }) => Promise<Record<string, unknown>>;
   onEndCallRequested?: (args: EndCallArgs) => void;
@@ -214,17 +130,17 @@ export async function openGeminiLiveSession(opts: {
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         ...(LANGUAGE_CODE ? { speechConfig: { languageCode: LANGUAGE_CODE } } : {}),
-        tools: [{ functionDeclarations: toolsFor(!!opts.claim, !!opts.onDtmf) }],
+        tools: [{ functionDeclarations: toolsFor(!!opts.onDtmf) }],
       },
       callbacks: {
-        onmessage: async (msg) => {
+        onmessage: async (msg: any) => {
           if (sessionClosed) return;
 
           if (msg.serverContent?.interrupted) opts.onInterrupted?.();
 
           if (msg.toolCall?.functionCalls?.length) {
             const functionResponses = await Promise.all(
-              msg.toolCall.functionCalls.map(async (fc) => {
+              msg.toolCall.functionCalls.map(async (fc: any) => {
                 if (fc.name === "end_call") {
                   endCallArgs = fc.args as unknown as EndCallArgs;
                   endCallPending = true;
@@ -248,12 +164,6 @@ export async function openGeminiLiveSession(opts: {
                     ? await opts.onHandoff(fc.args as any).catch(() => handoffToolResponse("owner_unavailable"))
                     : handoffToolResponse("owner_unavailable");
                   return { id: fc.id, name: fc.name, response: result };
-                }
-                if (!opts.claim && fc.name && (isCalendarTool(fc.name) || fc.name === "check_approval")) {
-                  const result = await opts
-                    .onToolCall?.(fc.name, fc.args ?? {})
-                    .catch(() => ({ error: "calendar_unavailable" }));
-                  return { id: fc.id, name: fc.name, response: (result ?? { error: "calendar_unavailable" }) as Record<string, unknown> };
                 }
                 return { id: fc.id, name: fc.name, response: { error: "unknown tool" } };
               })
@@ -280,7 +190,7 @@ export async function openGeminiLiveSession(opts: {
             agentTurnBuffer += outputTranscription;
           }
 
-          const audioPart = msg.serverContent?.modelTurn?.parts?.find((p) => p.inlineData?.data);
+          const audioPart = msg.serverContent?.modelTurn?.parts?.find((p: any) => p.inlineData?.data);
           if (audioPart?.inlineData?.data) {
             const buf = Buffer.from(audioPart.inlineData.data, "base64");
             const pcm24k = new Int16Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 2));
@@ -304,7 +214,7 @@ export async function openGeminiLiveSession(opts: {
             if (endCallPending) requestEndCall();
           }
         },
-        onerror: (err) => {
+        onerror: (err: any) => {
           logger.error({ err }, "geminiVoiceSession: live session error");
           if (err instanceof Error) {
             logger.error({ errorMessage: err.message, errorStack: err.stack }, "geminiVoiceSession: error details");

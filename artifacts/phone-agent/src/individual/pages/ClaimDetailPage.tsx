@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'wouter';
 import { LoaderCircle } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
@@ -13,7 +13,8 @@ interface Analysis {
   missingDocuments: string[]; deadlines: string[];
   claimedAmount: string | null; offeredAmount: string | null;
   differences: string[]; questionsForInsurer: string[];
-  appealDraft: string | null; nextSteps: string[]; skipped?: string[];
+  appealDraft: string | null; appealDraftEdited?: boolean; appealDraftAi?: string | null;
+  nextSteps: string[]; skipped?: string[];
 }
 
 function Section({ title, items }: { title: string; items: string[] }) {
@@ -44,6 +45,12 @@ export function ClaimDetailPage() {
   const [busy, setBusy] = useState(false);
   const [language, setLanguage] = useState('auto');
   const [ivr, setIvr] = useState('');
+  const [appealText, setAppealText] = useState('');
+  const [appealAi, setAppealAi] = useState<string | null>(null);
+  const [appealEdited, setAppealEdited] = useState(false);
+  const [appealDirty, setAppealDirty] = useState(false);
+  const appealDirtyRef = useRef(false);
+  appealDirtyRef.current = appealDirty;
 
   const openDocument = async (file: { id: string; filename: string }, page?: number | null) => {
     const isPdf = /\.pdf$/i.test(file.filename);
@@ -55,7 +62,17 @@ export function ClaimDetailPage() {
     else Object.assign(document.createElement('a'), { href, download: file.filename }).click();
   };
 
-  const load = () => apiFetch(url).then((r) => (r.ok ? r.json() : null)).then((c) => c && setClaim(c)).catch(() => {});
+  const load = () => apiFetch(url).then((r) => (r.ok ? r.json() : null)).then((c) => {
+    if (!c) return;
+    setClaim(c);
+    // Keep the textarea in sync with the saved draft unless the user is mid-edit.
+    if (!appealDirtyRef.current) {
+      const an = c.analysis as Analysis | null;
+      setAppealText(an?.appealDraft ?? '');
+      setAppealAi(an?.appealDraftAi ?? null);
+      setAppealEdited(!!an?.appealDraftEdited);
+    }
+  }).catch(() => {});
   useEffect(() => {
     void load();
     const timer = setInterval(load, 3000);
@@ -148,10 +165,45 @@ export function ClaimDetailPage() {
           <Section title="Deadlines" items={a.deadlines} />
           <Section title="Ask the insurer" items={a.questionsForInsurer} />
           <Section title="Next steps" items={a.nextSteps} />
-          {a.appealDraft && (
+          {(a.appealDraft || appealText || a.appealDraftAi) && (
             <div className="mt-4">
-              <h4 className="text-sm font-semibold">Appeal draft (review before sending)</h4>
-              <textarea defaultValue={a.appealDraft} rows={10} className="mt-1 w-full rounded-xl border border-card-border bg-background p-3 text-sm" />
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold">Appeal draft (review before sending)</h4>
+                <span className="text-xs text-muted-foreground">
+                  {appealEdited ? 'Edited by you — saved' : appealAi ? 'AI-generated' : ''}
+                </span>
+              </div>
+              <textarea
+                value={appealText}
+                onChange={(e) => { setAppealText(e.target.value); setAppealDirty(true); }}
+                rows={10}
+                className="mt-1 w-full rounded-xl border border-card-border bg-background p-3 text-sm"
+              />
+              <div className="mt-2 flex gap-2">
+                <button
+                  className={button}
+                  disabled={busy || !appealDirty}
+                  onClick={async () => {
+                    if (await send('/appeal', 'PUT', { text: appealText })) {
+                      setAppealDirty(false);
+                      setAppealEdited(appealAi !== null && appealText !== appealAi);
+                    }
+                  }}
+                >Save appeal draft</button>
+                {appealEdited && appealAi && (
+                  <button
+                    className={button}
+                    disabled={busy}
+                    onClick={async () => {
+                      if (await send('/appeal', 'PUT', { revert: true })) {
+                        setAppealText(appealAi);
+                        setAppealEdited(false);
+                        setAppealDirty(false);
+                      }
+                    }}
+                  >Restore AI draft</button>
+                )}
+              </div>
             </div>
           )}
           <Section title="Not read" items={(a.skipped ?? [])} />

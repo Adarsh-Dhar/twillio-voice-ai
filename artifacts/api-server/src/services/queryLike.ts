@@ -1,10 +1,8 @@
 import { Router, type IRouter } from "express";
 import { prisma } from "@workspace/db-prisma";
-import { scheduleExtraction } from "./taskExtraction";
 import { sourcesInclude, contactCardSelect } from "../lib/prismaSelects";
 import { asyncHandler } from "../lib/asyncHandler";
 import { logger } from "../lib/logger";
-import { resolveOpenLoopsByQueryId } from "./memory";
 
 
 
@@ -307,16 +305,6 @@ export function makeQueryLikeRouter(opts: QueryLikeOptions): IRouter {
         where: { id: query.conversationId },
         data: { updatedAt: new Date() },
       });
-
-      // Phase 4: Resolve open loops associated with this query
-      try {
-        await resolveOpenLoopsByQueryId(query.id);
-      } catch (err) {
-        logger.error({ err, queryId: query.id }, "queryLike: failed to resolve open loops for query");
-      }
-
-      // Re-run extraction so the agent sees the user's answer immediately
-      scheduleExtraction(query.conversationId);
 
       res.json(updated);
     }, `Failed to answer ${resourceName}`)

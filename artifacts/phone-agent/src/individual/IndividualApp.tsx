@@ -27,7 +27,7 @@ export default function IndividualApp() {
     const handoffId = p.get('handoff');
     const callId = p.get('call');
     if (handoffId && callId) {
-      setHandoffCall({ callId, contactName: 'your call', handoff: { id: handoffId, reason: 'Your agent asked you to join' } });
+      setHandoffCall({ callId, contactName: 'your call', handoff: { id: handoffId, reason: 'ClaimMate asked you to join' } });
       window.history.replaceState({}, '', window.location.pathname);
     }
   }, []);
@@ -91,32 +91,32 @@ export default function IndividualApp() {
     (event) => {
       console.log('Post-call question received:', event);
       toast({
-        title: 'Your call agent has a question',
+        title: 'ClaimMate has a question',
         description: event.question,
       });
     },
     (event) => {
       // The agent placed (scheduled call) or answered (auto-answer) a call by itself.
       toast({
-        title: event.direction === 'outbound' ? 'Your agent is calling' : 'Your agent answered a call',
+        title: event.direction === 'outbound' ? 'ClaimMate is calling' : 'ClaimMate answered a call',
         description:
           event.direction === 'outbound'
             ? `${event.contactName ?? 'A contact'}${event.title ? ` — ${event.title}` : ''}. Open Calls to watch the transcript.`
-            : `${event.contactName ?? 'A business'} called. Open Calls to watch the transcript.`,
+            : `${event.contactName ?? 'An insurer'} called. Open Calls to watch the transcript.`,
       });
     },
     (event) => {
       setHandoffCall({
         callId: event.callId,
-        contactName: event.contactName || 'the business',
+        contactName: event.contactName || 'the insurer',
         handoff: { id: event.handoffId, reason: event.reason, summary: event.summary },
       });
     },
     (event) => {
       // Agent completed a call
       toast({
-        title: 'Agent call completed',
-        description: `Your agent finished a call with ${event.contactName || 'a business'}. Outcome: ${event.outcome || 'unknown'}`,
+        title: 'ClaimMate call completed',
+        description: `ClaimMate finished a call with ${event.contactName || 'an insurer'}. Outcome: ${event.outcome || 'unknown'}`,
       });
     }
   );

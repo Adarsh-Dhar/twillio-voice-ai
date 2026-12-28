@@ -1,4 +1,4 @@
-import { MessageCircle, Sparkles, Shield, PhoneCall } from 'lucide-react';
+import { FileText, Sparkles, Shield, PhoneCall } from 'lucide-react';
 import { Link } from 'wouter';
 import { API_BASE_URL } from '@/lib/api/shared';
 
@@ -31,11 +31,11 @@ export function SignupPage() {
         {/* Brand */}
         <div className="mb-10 flex flex-col items-center gap-4">
           <span className="grid h-16 w-16 place-items-center rounded-[22px] bg-[hsl(var(--accent))] text-[hsl(var(--accent-foreground))] shadow-md">
-            <MessageCircle size={28} strokeWidth={2.5} />
+            <FileText size={28} strokeWidth={2.5} />
           </span>
           <div className="text-center">
-            <h1 className="text-2xl font-bold tracking-tight">phone agent</h1>
-            <p className="mt-1 text-sm text-muted-foreground">your personal phone call inbox</p>
+            <h1 className="text-2xl font-bold tracking-tight">ClaimMate</h1>
+            <p className="mt-1 text-sm text-muted-foreground">your insurance claim assistant</p>
           </div>
         </div>
 

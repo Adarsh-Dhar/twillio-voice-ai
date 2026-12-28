@@ -19,7 +19,6 @@ import { logger } from "../lib/logger";
 import { broadcastCallExhausted } from "./notifications";
 import { notifyOwnerFallback } from "./outbound";
 import { decideAfterDecline, resolveDeclinePrefs } from "./declinePolicy";
-import { isIntroTask } from "./introCall";
 
 export async function handleAgentCallDeclined(callId: string, now = new Date()): Promise<void> {
   try {
@@ -44,8 +43,6 @@ export async function handleAgentCallDeclined(callId: string, now = new Date()):
     });
     if (!task || !task.contact.ownerId) return;
     if (task.status !== "open" && task.status !== "in_progress") return;
-    // Intro calls (agent introducing itself to a new business) keep their own, gentler flow.
-    if (isIntroTask(task)) return;
 
     const ownerId = task.contact.ownerId;
     const owner = await prisma.account.findUnique({

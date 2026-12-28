@@ -6,7 +6,6 @@ import 'dotenv/config';
 import app from "./app";
 import { logger } from "./lib/logger";
 import { requireTestModeOrExit } from "./lib/testMode";
-import { sweepStaleConversations } from "./services/taskExtraction";
 import { attachVoiceStreams } from "./services/voice";
 import { startCallScheduler } from "./services/callScheduler";
 import type { Server } from "http";
@@ -51,10 +50,6 @@ requireTestModeOrExit();
 
 const server = app.listen(port, () => {
   logger.info({ port }, "Server listening");
-
-  // On every boot, pick up any conversations that missed extraction due to
-  // a restart killing their in-flight debounce timers.
-  void sweepStaleConversations();
 
   // Start the call-due scheduler — watches scheduled follow-up calls
   // (e.g. claim call-backs) and notifies connected browser tabs when it's

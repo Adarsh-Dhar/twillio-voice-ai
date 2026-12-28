@@ -5,6 +5,7 @@
  */
 
 import rateLimit from 'express-rate-limit';
+import type { Request, Response, NextFunction } from 'express';
 
 // Disable rate limiting for testing if TEST_MODE is set
 const TEST_MODE = process.env.TEST_MODE === 'true';
@@ -14,7 +15,7 @@ const TEST_MODE = process.env.TEST_MODE === 'true';
  * 100 requests per 15 minutes per IP (or unlimited in test mode)
  */
 export const generalRateLimit = TEST_MODE
-  ? (_req, _res, next) => next()
+  ? (_req: Request, _res: Response, next: NextFunction) => next()
   : rateLimit({
       windowMs: 15 * 60 * 1000, // 15 minutes
       max: 100,
@@ -30,7 +31,7 @@ export const generalRateLimit = TEST_MODE
  * 50 requests per minute per IP (or unlimited in test mode)
  */
 export const strictRateLimit = TEST_MODE
-  ? (_req, _res, next) => next()
+  ? (_req: Request, _res: Response, next: NextFunction) => next()
   : rateLimit({
       windowMs: 60 * 1000, // 1 minute
       max: 50,
@@ -46,7 +47,7 @@ export const strictRateLimit = TEST_MODE
  * 20 requests per minute per IP (or unlimited in test mode)
  */
 export const writeRateLimit = TEST_MODE
-  ? (_req, _res, next) => next()
+  ? (_req: Request, _res: Response, next: NextFunction) => next()
   : rateLimit({
       windowMs: 60 * 1000, // 1 minute
       max: 20,

@@ -1,46 +1,15 @@
 import { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
-import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
 import { apiFetch } from '@/lib/api/shared';
 
-type Pref = { id: string; label: string; description: string; enabled: boolean };
-
-const DEFAULT_PREFS: Pref[] = [
-  {
-    id: 'concise',
-    label: 'Concise responses',
-    description: 'Keep answers short and to the point.',
-    enabled: true,
-  },
-  {
-    id: 'clarify',
-    label: 'Ask clarifying questions',
-    description: "Ask before acting if the intent isn't clear.",
-    enabled: true,
-  },
-  {
-    id: 'confirm',
-    label: 'Confirm before taking action',
-    description: 'Always confirm before making calls or changes.',
-    enabled: false,
-  },
-];
-
 export function Preferences({ onClose }: { onClose: () => void }) {
-  const [prefs, setPrefs] = useState<Pref[]>(DEFAULT_PREFS);
   const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const [timezone, setTimezone] = useState<string>(browserTimezone);
   const [quietHoursStart, setQuietHoursStart] = useState<number | null>(null);
   const [quietHoursEnd, setQuietHoursEnd] = useState<number | null>(null);
   const [declineDelayMin, setDeclineDelayMin] = useState(30);
   const [declineMaxRetries, setDeclineMaxRetries] = useState(2);
-  const [ownerResponseTimeoutSec, setOwnerResponseTimeoutSec] = useState(60);
-
-  const toggle = (id: string) =>
-    setPrefs((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, enabled: !p.enabled } : p)),
-    );
 
   // Load user's timezone and call preferences on mount
   useEffect(() => {
@@ -85,31 +54,6 @@ export function Preferences({ onClose }: { onClose: () => void }) {
       .catch(() => {
         // Keep defaults (30 min, 2 recalls)
       });
-
-    apiFetch('/api/user/response-style')
-      .then((res) => res.json())
-      .then((data) => {
-        setPrefs((prev) =>
-          prev.map((p) => {
-            if (p.id === 'concise') return { ...p, enabled: data.concise ?? true };
-            if (p.id === 'clarify') return { ...p, enabled: data.askClarifying ?? true };
-            if (p.id === 'confirm') return { ...p, enabled: data.confirmBeforeAction ?? false };
-            return p;
-          })
-        );
-      })
-      .catch(() => {
-        // Keep defaults
-      });
-
-    apiFetch('/api/user/owner-response-timeout')
-      .then((res) => res.json())
-      .then((data) => {
-        if (typeof data.timeoutSec === 'number') setOwnerResponseTimeoutSec(data.timeoutSec);
-      })
-      .catch(() => {
-        // Keep default (60 seconds)
-      });
   }, []);
 
   // Get all available timezones, plus the current one if not in the list
@@ -134,26 +78,6 @@ export function Preferences({ onClose }: { onClose: () => void }) {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ delayMin: declineDelayMin, maxRetries: declineMaxRetries }),
-      });
-
-      const concisePref = prefs.find((p) => p.id === 'concise');
-      const clarifyPref = prefs.find((p) => p.id === 'clarify');
-      const confirmPref = prefs.find((p) => p.id === 'confirm');
-
-      await apiFetch('/api/user/response-style', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          concise: concisePref?.enabled,
-          askClarifying: clarifyPref?.enabled,
-          confirmBeforeAction: confirmPref?.enabled,
-        }),
-      });
-
-      await apiFetch('/api/user/owner-response-timeout', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ timeoutSec: ownerResponseTimeoutSec }),
       });
     } catch (err) {
       console.error('Failed to save preferences:', err);
@@ -180,38 +104,11 @@ export function Preferences({ onClose }: { onClose: () => void }) {
         {/* Scrollable content area */}
         <div className="flex-1 overflow-y-auto px-6">
           <p className="mb-5 text-sm text-[hsl(var(--muted-foreground))]">
-            ClaimMate calls your insurers on your behalf. These settings control how it talks and when it tries again.
+            ClaimMate calls your insurers on your behalf. Calls always ask for consent first and are transcribed for your records.
           </p>
 
-          {/* Toggle rows */}
-          <div className="space-y-4">
-            {prefs.map((pref) => (
-              <div
-                key={pref.id}
-                className="flex items-center justify-between gap-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3"
-              >
-                <div className="flex-1">
-                  <Label
-                    htmlFor={`pref-${pref.id}`}
-                    className="cursor-pointer text-sm font-medium leading-none"
-                  >
-                    {pref.label}
-                  </Label>
-                  <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-                    {pref.description}
-                  </p>
-                </div>
-                <Switch
-                  id={`pref-${pref.id}`}
-                  checked={pref.enabled}
-                  onCheckedChange={() => toggle(pref.id)}
-                />
-              </div>
-            ))}
-          </div>
-
-          {/* When an insurer rejects the call */}
-          <div className="mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3" data-testid="decline-retry-settings">
+          {/* When an insurer doesn't pick up */}
+          <div className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3" data-testid="decline-retry-settings">
             <Label className="text-sm font-medium leading-none">If the insurer doesn't pick up</Label>
             <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
               ClaimMate waits, calls again, and after the last recall stops and tells you the insurer is not responding.
@@ -258,7 +155,7 @@ export function Preferences({ onClose }: { onClose: () => void }) {
               Timezone
             </Label>
             <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              Used for date/time resolution in calls
+              Used for call scheduling and date references
             </p>
             <select
               id="timezone"
@@ -280,7 +177,7 @@ export function Preferences({ onClose }: { onClose: () => void }) {
               Quiet hours
             </Label>
             <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              Don't trigger call notifications during these hours (0-23). Leave empty to disable.
+              Don't send call reminders during these hours (0-23). Leave empty to disable.
             </p>
             <div className="mt-2 flex gap-2">
               <div className="flex-1">
@@ -309,28 +206,6 @@ export function Preferences({ onClose }: { onClose: () => void }) {
                   placeholder="e.g., 8"
                 />
               </div>
-            </div>
-          </div>
-
-          {/* Owner response timeout */}
-          <div className="mt-6 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-3">
-            <Label htmlFor="owner-timeout" className="text-sm font-medium leading-none">
-              Agent wait time
-            </Label>
-            <p className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              How long the agent waits for you to respond during a call (15-180 seconds).
-            </p>
-            <div className="mt-2">
-              <input
-                id="owner-timeout"
-                type="number"
-                min="15"
-                max="180"
-                value={ownerResponseTimeoutSec}
-                onChange={(e) => setOwnerResponseTimeoutSec(parseInt(e.target.value) || 60)}
-                className="w-full rounded-lg border border-[hsl(var(--border))] bg-background px-3 py-2 text-sm outline-none focus:border-[hsl(var(--primary))]"
-              />
-              <span className="ml-2 text-xs text-[hsl(var(--muted-foreground))]">seconds</span>
             </div>
           </div>
         </div>

@@ -6,7 +6,7 @@ import { consentTwiml } from "../twilioCall";
 
 describe("claim V1", () => {
   it("gives claim calls no booking tools", () => {
-    expect(toolsFor(true, true).map((t) => t.name)).toEqual(["end_call", "ask_user", "request_human_handoff", "press_keys"]);
+    expect(toolsFor(true).map((t) => t.name)).toEqual(["end_call", "ask_user", "request_human_handoff", "press_keys"]);
   });
 
   it("never moves a call backwards", () => {

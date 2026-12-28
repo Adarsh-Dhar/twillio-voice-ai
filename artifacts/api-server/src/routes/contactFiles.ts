@@ -65,7 +65,7 @@ router.post("/", receiveFile, asyncHandler(async (req, res) => {
       filename: check.filename,
       mimeType: check.mimeType,
       size: req.file!.size,
-      data: req.file!.buffer,
+      data: new Uint8Array(req.file!.buffer),
     },
     select: LIST_SELECT,
   });

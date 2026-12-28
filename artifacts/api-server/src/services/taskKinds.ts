@@ -6,7 +6,6 @@ export const normalizeKind = (k: unknown): TaskKind =>
   typeof k === "string" && (TASK_KINDS as readonly string[]).includes(k) ? (k as TaskKind) : "other";
 export const executorOf = (k: TaskKind) => (AGENT_KINDS.includes(k) ? "agent" : "owner");
 export const allowsDateOnly = (k: TaskKind) => ["pay","submit","follow_up"].includes(k);
-export const syncsToCalendar = (k: TaskKind) => k !== "reminder" && k !== "other";
 
 /** Status on creation. follow_up opens only in agent mode with a firm date. */
 export function statusOnCreate(kind: TaskKind, confidence: number, o: { hasDate: boolean; agentMode?: boolean }) {

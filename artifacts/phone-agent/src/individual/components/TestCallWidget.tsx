@@ -94,7 +94,7 @@ export function TestCallWidget({
             <button
               type="button"
               onClick={() => void start()}
-              disabled={status === 'connecting' || status === 'active'}
+              disabled={status === 'connecting'}
               className="flex items-center gap-1.5 rounded-lg bg-[#3f8274] px-4 py-2 text-xs font-bold text-white hover:bg-[#356c61] disabled:cursor-not-allowed disabled:opacity-40"
             >
               {status === 'connecting' ? <LoaderCircle size={13} className="animate-spin" /> : <Mic size={13} />}

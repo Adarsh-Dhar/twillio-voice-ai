@@ -19,18 +19,17 @@ describe('callAnalysis', () => {
     expect(context).toContain('(Eastern Daylight Time)');
   });
 
-  it('buildAgentCallSystemInstruction with no ownerInfo returns the same text as before', () => {
+  it('buildAgentCallSystemInstruction names the policyholder and insurer', () => {
     const result = buildAgentCallSystemInstruction({
-      individualName: 'John Doe',
-      businessName: 'Acme Corp',
+      policyholderName: 'John Doe',
+      insurerName: 'Acme Insurance',
       direction: 'outbound',
       knowledgeFacts: [],
-      taskContext: null,
       timezone: 'Asia/Kolkata',
       ownerInfo: [],
     });
     expect(result).toContain('John Doe');
-    expect(result).toContain('Acme Corp');
+    expect(result).toContain('Acme Insurance');
     expect(result).toContain('You are ClaimMate');
   });
 });

@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { HealthCheckResponse } from "@workspace/api-zod";
-import { getRoomCount } from "../services/voiceStreamService";
+import { getRoomCount } from "../lib/introspection";
 import { getGeminiStats } from "../services/geminiText";
 
 const router: IRouter = Router();

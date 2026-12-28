@@ -44,7 +44,7 @@ export function LiveQuestionModal({
               <Send size={20} className="text-white" />
             </div>
             <div>
-              <h2 className="text-lg font-bold">Agent Needs Your Help</h2>
+              <h2 className="text-lg font-bold">ClaimMate Needs Your Help</h2>
               {liveQuestion.urgent && (
                 <span className="text-xs font-bold uppercase tracking-[.08em] text-red-600">
                   Urgent — during call

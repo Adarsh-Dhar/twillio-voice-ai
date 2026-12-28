@@ -207,18 +207,52 @@ router.post("/:claimId/analyze", limit("analyze", 10), asyncHandler(async (req, 
     text: f.mimeType === DOCX ? (await mammoth.extractRawText({ buffer: Buffer.from(f.data) })).value
       : f.mimeType.startsWith("text/") ? Buffer.from(f.data).toString("utf8") : null,
   })));
-  const analysis = verifySources(parseClaimAnalysis(result.text ?? ""), result.text ?? "", sources);
+  const fresh = verifySources(parseClaimAnalysis(result.text ?? ""), result.text ?? "", sources);
+  // A user-edited appeal draft is never overwritten by re-analysis; the new AI draft is kept
+  // alongside it so the user can still compare or revert.
+  const prev = (claim.analysis ?? {}) as Record<string, any>;
+  const analysis = {
+    ...fresh,
+    skipped,
+    appealDraftAi: fresh.appealDraft ?? null,
+    appealDraft: prev.appealDraftEdited ? prev.appealDraft ?? null : fresh.appealDraft ?? null,
+    appealDraftEdited: prev.appealDraftEdited === true,
+  };
 
   await prisma.claim.update({
     where: { id: claim.id },
     data: {
-      analysis: { ...analysis, skipped } as object,
+      analysis: analysis as object,
       claimAmount: claim.claimAmount ?? analysis.claimedAmount,
       events: { create: { type: "analysis", summary: "Documents analysed", data: { source: "document analysis", files: used.map((f) => f.filename) } } },
     },
   });
   res.json({ analysis, skipped });
 }, "Failed to analyze claim"));
+
+/** Save the policyholder's edits to the appeal draft, or revert to the AI draft. */
+router.put("/:claimId/appeal", asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  const prev = (claim.analysis ?? {}) as Record<string, any>;
+  let appealDraft: string | null;
+  let appealDraftEdited: boolean;
+  if (req.body?.revert === true) {
+    appealDraft = typeof prev.appealDraftAi === "string" ? prev.appealDraftAi : null;
+    appealDraftEdited = false;
+  } else {
+    if (typeof req.body?.text !== "string") { res.status(400).json({ error: "text is required" }); return; }
+    appealDraft = req.body.text.slice(0, 20000);
+    appealDraftEdited = appealDraft !== (prev.appealDraftAi ?? null);
+  }
+  await prisma.claim.update({
+    where: { id: claim.id },
+    data: {
+      analysis: { ...prev, appealDraft, appealDraftEdited, appealDraftAi: prev.appealDraftAi ?? null } as object,
+      events: { create: { type: "edit", summary: appealDraftEdited ? "You edited the appeal draft" : "Appeal draft restored to the AI version", data: { source: "user" } } },
+    },
+  });
+  res.sendStatus(204);
+}, "Failed to save appeal draft"));
 
 router.post("/:claimId/calls", limit("call", 5), asyncHandler(async (req, res) => {
   const claim = res.locals.claim;

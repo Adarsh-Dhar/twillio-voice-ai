@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ArrowUpRight, CircleHelp, LogOut, MessageCircle, Phone as PhoneIcon, ShieldCheck, Users } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, FileText, LogOut, Phone as PhoneIcon, ShieldCheck, Users } from 'lucide-react';
 import { Link, useLocation } from 'wouter';
 import { IconButton } from '@/components/shared/IconButton';
 import { Preferences } from './Preferences';
@@ -42,11 +42,11 @@ export function AppLayout({
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-[224px] flex-col bg-[hsl(var(--sidebar))] px-5 py-6 text-[hsl(var(--sidebar-foreground))] md:flex">
         <Link href="/contacts" className="flex items-center gap-3 text-left">
           <span className="grid h-9 w-9 place-items-center rounded-[13px] bg-[hsl(var(--accent))] text-[hsl(var(--accent-foreground))]">
-            <MessageCircle size={17} strokeWidth={2.5} />
+            <FileText size={17} strokeWidth={2.5} />
           </span>
           <span>
-            <strong className="block text-[15px] tracking-tight">phone agent</strong>
-            <small className="font-mono text-[9px] uppercase tracking-[.18em] text-[#a8b9b2]">personal inbox</small>
+            <strong className="block text-[15px] tracking-tight">ClaimMate</strong>
+            <small className="font-mono text-[9px] uppercase tracking-[.18em] text-[#a8b9b2]">claims assistant</small>
           </span>
         </Link>
 
@@ -74,7 +74,7 @@ export function AppLayout({
             <ShieldCheck size={17} className="text-[#ff9a7f]" />
             <span className="font-mono text-[9px] uppercase tracking-[.13em] text-[#9fb0aa]">Your preferences</span>
           </div>
-          <p className="text-xs leading-5 text-[#dce5df]">I'll help you think things through and keep the next step clear.</p>
+          <p className="text-xs leading-5 text-[#dce5df]">I'll help you track claims, call insurers, and keep every update on record.</p>
           <button
             type="button"
             data-testid="button-open-preferences"
@@ -95,9 +95,9 @@ export function AppLayout({
         <header className="sticky top-0 z-10 flex h-[76px] items-center justify-between border-b border-[hsl(var(--border))] bg-background px-5 md:px-10">
           <div className="flex items-center gap-3 md:hidden">
             <span className="grid h-8 w-8 place-items-center rounded-[10px] bg-[hsl(var(--accent))]">
-              <MessageCircle size={15} />
+              <FileText size={15} />
             </span>
-            <strong className="text-sm">phone agent</strong>
+            <strong className="text-sm">ClaimMate</strong>
           </div>
           <div className="hidden items-center gap-2 md:flex">
             <span className="font-mono text-[10px] uppercase tracking-[.18em] text-[hsl(var(--muted-foreground))]">{currentDate}</span>

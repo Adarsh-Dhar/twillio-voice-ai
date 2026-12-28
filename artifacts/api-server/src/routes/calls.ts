@@ -18,7 +18,6 @@
 import { Router, type IRouter } from 'express';
 import { prisma } from '@workspace/db-prisma';
 import { asyncHandler } from '../lib/asyncHandler';
-import { syncTaskToCalendar } from '../services/googleCalendar';
 import { getAccountRole } from '../lib/roles';
 import {
   listCallsFor,
@@ -153,23 +152,7 @@ export function createCallsRouter(role: CallRole): IRouter {
                   },
                   include: { contact: true },
                 });
-                logger.info({ contactId: contact.id, nextAttemptAt }, 'Created callback task for blocked call');
-
-                // Sync to Google Calendar (non-blocking)
-                syncTaskToCalendar({
-                  id: task.id,
-                  title: task.title,
-                  description: task.description,
-                  dueDate: task.dueDate,
-                  status: task.status,
-                  googleEventId: task.googleEventId,
-                  kind: task.kind,
-                  meta: task.meta as any,
-                  contact: { name: task.contact.name || '', business: task.contact.business || '' },
-                  userId: req.userId!,
-                }).catch((err) => {
-                  logger.error({ err, taskId: task.id }, 'Failed to sync task to calendar');
-                });
+                logger.info({ contactId: contact.id, nextAttemptAt, taskId: task.id }, 'Created callback task for blocked call');
               } else {
                 logger.info({ contactId: contact.id, nextAttemptAt, existingTaskId: existingTask.id }, 'Task already exists for this time, skipping creation');
               }

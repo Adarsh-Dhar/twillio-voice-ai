@@ -1,21 +1,17 @@
 /**
- * Call Scheduler — the background "agent" that has calendar access (via
- * Task.dueDate, which is kept in sync with Google Calendar by
- * services/calendarSync.ts) and decides when it's time to call a contact.
+ * Call Scheduler — watches scheduled follow-up tasks and decides when it's
+ * time to notify the owner about a call.
  *
- * DESIGN DECISION: calls are in-app only. This scheduler never dials a phone
- * number. When a task's nextAttemptAt arrives:
- *   1. If the owner turned on AGENT MODE (Account.agentMode) and the task's contact is linked
- *      to a real business account (that is what dialCallAs needs), the AGENT places the
- *      call itself (services/agentCallTools.ts → dialCallAs): the business's app
- *      rings, and once they accept, the individual's AI agent talks to them.
- *      CALL_SCHEDULER_AUTO_DIAL=0 is a global kill switch: nobody's agent dials, owners are only notified.
- *   2. Otherwise (agent mode off, no linked business account, or the call can't be created) it
- *      broadcasts "call_due" to the owner's open browser tabs (services/presence.ts),
- *      falling back to push (services/push.ts) when they are offline.
+ * DESIGN DECISION: calls are in-app only and always owner-initiated. This
+ * scheduler never dials a phone number and never places calls by itself —
+ * every ClaimMate call is started explicitly by the policyholder (Twilio
+ * claim calls or the in-browser voice test). When a task's nextAttemptAt
+ * arrives it broadcasts "call_due" to the owner's open browser tabs
+ * (services/presence.ts), falling back to push (services/push.ts) when they
+ * are offline, then email when nothing else reaches them.
  * Do not reintroduce a carrier dial path here: it would create Call rows with no
  * individualId/businessId, which every ownership check in services/callSignaling.ts
- * relies on.
+ * relies on, and ClaimMate must never dial arbitrary contacts automatically.
  *
  * EXACT TIMING: the 30s poll alone could fire up to 30s late. startCallScheduler() also
  * arms a one-shot timer for the earliest upcoming nextAttemptAt (armWake), re-armed after
@@ -35,30 +31,16 @@ import { prisma } from "@workspace/db-prisma";
 import { logger } from "../lib/logger";
 import { broadcastCallDue, broadcastCallExhausted, broadcastTaskDue } from "./notifications";
 import { sendToAccount } from "./presence";
-import { computeNextAttempt, computeAutoDialRetry, isWithinAllowedWindow, parseBusinessHours, MAX_ATTEMPTS, resolveEffectiveHours, DEFAULT_BUSINESS_HOURS } from "./schedulerPolicy";
-import { agentPlaceCall } from "./agentCallTools";
+import { computeNextAttempt, isWithinAllowedWindow, MAX_ATTEMPTS, resolveEffectiveHours, DEFAULT_BUSINESS_HOURS } from "./schedulerPolicy";
 import { RINGING_TIMEOUT_MS } from "./callSignaling";
 import type { Closure } from "./closurePolicy";
 import { AGENT_KINDS, normalizeKind, nextFireAfter } from "./taskKinds";
-import { sweepOverdueLoops } from "./memory/loopSweeper";
-import { isIntroTask, recordIntroOutcome } from "./introCall";
-import { notifyOwnerFallback, messageBusinessFallback } from "./outbound";
-import { runDigestCycle } from "./ownerDigest";
+import { notifyOwnerFallback } from "./outbound";
 
 const POLL_INTERVAL_MS = Number(process.env.CALL_SCHEDULER_POLL_MS) || 30_000;
 const STALE_WINDOW_MS = (Number(process.env.SCHEDULER_STALE_HOURS) || 24) * 60 * 60 * 1000;
 const CLAIM_TTL_MS = Number(process.env.SCHEDULER_CLAIM_TTL_MS) || 5 * 60 * 1000;
 const CONCURRENCY_LIMIT = 5;
-
-/** The agent dials by itself when the task's contact is a linked business. 0 = notify only. */
-let autoDialOverride: boolean | null = null;
-/** Test hook (/_test/scheduler/auto-dial). null = follow CALL_SCHEDULER_AUTO_DIAL. */
-export function setAutoDialOverride(v: boolean | null) { autoDialOverride = v; }
-function isAutoDialEnabled(): boolean {
-  return autoDialOverride ?? (process.env.CALL_SCHEDULER_AUTO_DIAL !== "0");
-}
-/** Calendar-created call tasks ignore quiet hours / business hours unless this is "1" (closures still apply). */
-const CALENDAR_CALLS_RESPECT_HOURS = process.env.CALENDAR_CALLS_RESPECT_HOURS === "1";
 
 const WAKE_PAD_MS = 5; // timers can fire a hair early relative to Date.now()
 
@@ -147,8 +129,6 @@ async function announceUnreached(p: {
   title: string;
   ownerId: string;
   attempts: number;
-  /** True only when the agent was the caller. If the owner was the one asked to call, the business is not contacted. */
-  messageBusiness: boolean;
 }): Promise<void> {
   const reached = await broadcastCallExhausted({
     type: "call_exhausted",
@@ -163,18 +143,9 @@ async function announceUnreached(p: {
   if (!reached) {
     await notifyOwnerFallback(p.ownerId, {
       subject: `Couldn't reach ${p.contactName}`,
-      text: `Your agent tried ${p.attempts} times to reach ${p.contactName} about "${p.title}" and couldn't get through (they may be offline or unavailable).`,
-      url: `/tasks/${p.taskId}`,
+      text: `ClaimMate tried ${p.attempts} times to reach ${p.contactName} about "${p.title}" and couldn't get through.`,
+      url: `/claims`,
       taskId: p.taskId,
-    });
-  }
-  if (p.messageBusiness) {
-    await messageBusinessFallback({
-      ownerId: p.ownerId,
-      contactId: p.contactId,
-      taskId: p.taskId,
-      taskTitle: p.title,
-      attempts: p.attempts,
     });
   }
 }
@@ -210,7 +181,6 @@ async function handleFinalMissedAgentCall(callId: string, taskId: string): Promi
       title: task.title,
       ownerId: task.contact.ownerId,
       attempts: task.callAttempts,
-      messageBusiness: !isIntroTask(task),
     });
   } catch (err) {
     logger.error({ err, callId, taskId }, "callScheduler: failed to announce final missed call");
@@ -357,13 +327,7 @@ export async function checkDueTasks(): Promise<void> {
       logger.info({ count: stuckPastResult.count }, "callScheduler: recovered stuck tasks with past nextAttemptAt");
     }
 
-    // Overdue promises -> check-in call tasks. Runs before the due-task query below so a new
-    // check-in can fire in this same cycle. Never throws.
-    await sweepOverdueLoops(now);
-
-    // Owner digest (agent mode). Throttled and claim-guarded inside; fire and forget so a slow
-    // email provider never delays dialing.
-    void runDigestCycle(now);
+    // Owner digest removed with the generic assistant; nothing claim-specific to sweep here.
 
     // Recover stuck claims (claimed for longer than CLAIM_TTL_MS)
     const claimStaleThreshold = new Date(now.getTime() - CLAIM_TTL_MS);
@@ -613,16 +577,12 @@ async function processTask(
         : [];
     }
 
-    // A call the user put on their calendar for a specific time runs at that time, even outside the
-    // contact's usual opening hours or the owner's quiet hours (they chose it explicitly). Closures
-    // the business declared (holiday / out of service) still block it.
-    const ignoreHours = task.source === "calendar" && !CALENDAR_CALLS_RESPECT_HOURS;
     const windowCheck = isWithinAllowedWindow(
       now,
       ownerTz,
-      ignoreHours ? null : owner.quietHoursStart,
-      ignoreHours ? null : owner.quietHoursEnd,
-      ignoreHours ? null : businessHours || null,
+      owner.quietHoursStart,
+      owner.quietHoursEnd,
+      businessHours || null,
       closures,
     );
 
@@ -666,71 +626,22 @@ async function processTask(
       return;
     }
 
-    // Preferred path: the agent places the call itself. It applies when:
-    // 1. Owner is an individual with agent mode ON, contact is linked to a business account
-    // 2. Owner is an individual with agent mode ON, contact is a business account (intro calls)
-    // With agent mode off the owner is notified instead.
-    let autoDialed = false;
-    let delivered = false;
-    
-    logger.info(
-      { taskId: task.id, autoDialEnabled: isAutoDialEnabled(), ownerAgentMode: owner.agentMode, ownerIsService: owner.isService },
-      "callScheduler: auto-dial eligibility check"
-    );
-    
-    if (isAutoDialEnabled() && owner.agentMode && !owner.isService) {
-      // Check if we can auto-dial: either contact is linked to a business, or contact IS a business
-      const canDialLinked = contact.linkedAccountId && biz;
-      const canDialBusiness = contact.isService && contact.phone;
-      
-      logger.info(
-        { taskId: task.id, canDialLinked, canDialBusiness, contactIsService: contact.isService, contactPhone: contact.phone, linkedAccountId: contact.linkedAccountId },
-        "callScheduler: auto-dial check"
-      );
-      
-      if (canDialLinked || canDialBusiness) {
-        const outcome = await agentPlaceCall({
-          ownerId: contact.ownerId,
-          contactId: contact.id,
-          contactName: contact.name,
-          taskId: task.id,
-          taskTitle: task.title,
-        });
-        if (outcome.kind === "ringing") {
-          autoDialed = true;
-          delivered = true;
-        } else if (outcome.kind === "missed") {
-          autoDialed = true; // business offline; a missed Call row exists, retry soon
-        } else {
-          logger.info(
-            { taskId: task.id, reason: outcome.reason },
-            "callScheduler: agent could not place call, falling back to notification",
-          );
-        }
-      }
-    }
-
-    // Fallback path (also the only path when auto-dial is off / contact isn't dialable): notify the user.
-    if (!autoDialed) {
-      delivered = await broadcastCallDue({
-        type: "call_due",
-        taskId: task.id,
-        contactId: task.contactId,
-        contactName: contact.name,
-        title: task.title,
-        description: task.description,
-        ownerId: contact.ownerId,
-        attempt: task.callAttempts + 1,
-        maxAttempts: MAX_ATTEMPTS,
-      });
-    }
+    // ClaimMate never dials on its own: notify the owner to place the call.
+    const delivered = await broadcastCallDue({
+      type: "call_due",
+      taskId: task.id,
+      contactId: task.contactId,
+      contactName: contact.name,
+      title: task.title,
+      description: task.description,
+      ownerId: contact.ownerId,
+      attempt: task.callAttempts + 1,
+      maxAttempts: MAX_ATTEMPTS,
+    });
 
     // Increment attempt count and set lastAttemptAt
     const newAttempts = task.callAttempts + 1;
-    // An intro call is not urgent: retry on the normal 15 min / 1 h / 4 h steps, not 2 and 10 minutes.
-    const nextAttemptTime = autoDialed && !isIntroTask(task)
-      ? computeAutoDialRetry(newAttempts, now)
-      : computeNextAttempt(newAttempts, now);
+    const nextAttemptTime = computeNextAttempt(newAttempts, now);
 
     if (newAttempts >= MAX_ATTEMPTS) {
       // Exhausted attempts - mark as exhausted and notify owner
@@ -742,24 +653,15 @@ async function processTask(
           schedulerStatus: "exhausted",
         },
       });
-      await recordIntroOutcome(task.id, "final_failure");
 
-      // If the final attempt just started ringing, don't tell the user "couldn't reach" yet — the
-      // Call row shows how it ended.
-      if (!(autoDialed && delivered)) {
-        await announceUnreached({
-          taskId: task.id,
-          contactId: task.contactId,
-          contactName: contact.name,
-          title: task.title,
-          ownerId: contact.ownerId,
-          attempts: newAttempts,
-          // autoDialed here means the agent dialled and the business was offline (a "missed" call).
-          // If the owner was merely notified to call, the owner is responsible and the business is left alone.
-          // Never send the fallback message to a business for an intro call.
-          messageBusiness: autoDialed && !isIntroTask(task),
-        });
-      }
+      await announceUnreached({
+        taskId: task.id,
+        contactId: task.contactId,
+        contactName: contact.name,
+        title: task.title,
+        ownerId: contact.ownerId,
+        attempts: newAttempts,
+      });
 
       logger.info(
         { taskId: task.id, attempts: newAttempts },
@@ -827,7 +729,7 @@ async function processOwnerTask(task: any, now: Date): Promise<void> {
   const tz = owner.timezone || process.env.DEFAULT_TIMEZONE || "UTC";
 
   // Quiet hours only. Business hours and closures do not apply to owner kinds.
-  if (!isWithinAllowedWindow(now, tz, null, owner.quietHoursStart, owner.quietHoursEnd).allowed) {
+  if (!isWithinAllowedWindow(now, tz, owner.quietHoursStart, owner.quietHoursEnd, null).allowed) {
     const next = computeNextAttempt(task.callAttempts + 1, now);
     // Defer without consuming the reminder: lastAttemptAt and callAttempts stay untouched.
     await prisma.task.update({

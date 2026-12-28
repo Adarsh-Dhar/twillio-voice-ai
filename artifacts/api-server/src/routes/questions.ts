@@ -104,10 +104,6 @@ export async function handleQueryDismissed(
     });
     logger.info({ conversationId: query.conversationId }, "questions/dismiss: ended conversation");
   }
-
-  // Re-run extraction to process the dismissal
-  const { scheduleExtraction } = await import("../services/taskExtraction");
-  scheduleExtraction(query.conversationId);
 }
 
 const router: IRouter = Router();

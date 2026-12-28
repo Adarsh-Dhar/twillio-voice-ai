@@ -1,4 +1,4 @@
-import { MessageCircle, AlertCircle } from 'lucide-react';
+import { FileText, AlertCircle } from 'lucide-react';
 import { Link } from 'wouter';
 import { useEffect, useState } from 'react';
 import { API_BASE_URL } from '@/lib/api/shared';
@@ -25,11 +25,11 @@ export function LoginPage() {
         {/* Brand */}
         <div className="mb-10 flex flex-col items-center gap-4">
           <span className="grid h-16 w-16 place-items-center rounded-[22px] bg-[hsl(var(--accent))] text-[hsl(var(--accent-foreground))] shadow-md">
-            <MessageCircle size={28} strokeWidth={2.5} />
+            <FileText size={28} strokeWidth={2.5} />
           </span>
           <div className="text-center">
-            <h1 className="text-2xl font-bold tracking-tight">phone agent</h1>
-            <p className="mt-1 text-sm text-muted-foreground">your personal phone call inbox</p>
+            <h1 className="text-2xl font-bold tracking-tight">ClaimMate</h1>
+            <p className="mt-1 text-sm text-muted-foreground">your insurance claim assistant</p>
           </div>
         </div>
 
@@ -45,7 +45,7 @@ export function LoginPage() {
         <div className="rounded-[22px] border border-card-border bg-card p-8 shadow-sm">
           <h2 className="mb-1 text-base font-semibold">Welcome back</h2>
           <p className="mb-6 text-sm text-muted-foreground">
-            Sign in with your Google account to access your contacts, calls, and tasks.
+            Sign in with your Google account to manage your claims, insurers, and calls.
           </p>
 
           <button
@@ -63,7 +63,7 @@ export function LoginPage() {
           </button>
 
           <p className="mt-4 text-center text-[11px] text-muted-foreground">
-            Signing in also connects your Google Calendar so tasks sync automatically.
+            Google is used only to verify your identity — no calendar access is requested.
           </p>
         </div>
 

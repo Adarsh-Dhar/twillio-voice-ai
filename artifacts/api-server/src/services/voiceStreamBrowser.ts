@@ -29,7 +29,6 @@ import { languageRule } from "./claimmate";
 import { claimKnowledge } from "./claimRecord";
 import { logger } from "../lib/logger";
 import { loadOwnerInfo } from "./ownerInfo";
-import { buildBriefing, renderMemoryBlock } from "./memory";
 
 // A fixed synthetic contact that all browser test calls are logged against,
 // so they show up in the normal Contact/Conversation/Task UI without needing
@@ -139,55 +138,6 @@ export function createBrowserVoiceStream(): WebSocketServer {
               contact = await getOrCreateTestContact(authUserId);
             }
 
-            // If this call was triggered from a specific task (e.g. "Call"
-            // on a calendar event), pull its title/description in so the
-            // agent opens the call already knowing what it's calling about.
-            let taskContext: {
-              title: string;
-              description: string | null;
-              kind: string;
-              dueDate: Date | null;
-              meta: Record<string, unknown> | null;
-              parentTaskId: string | null;
-              appointment?: { title: string; dueDate: Date | null; ref?: string } | null;
-            } | null = null;
-            if (taskId) {
-              const task = await prisma.task.findUnique({
-                where: { id: taskId },
-                select: { title: true, description: true, kind: true, dueDate: true, meta: true, parentTaskId: true, contactId: true },
-              });
-              if (task && task.contactId === contact.id) {
-                let appointment = null;
-                if (task.parentTaskId) {
-                  const parent = await prisma.task.findUnique({
-                    where: { id: task.parentTaskId },
-                    select: { title: true, dueDate: true, meta: true, kind: true },
-                  });
-                  if (parent && parent.kind === 'appointment') {
-                    appointment = {
-                      title: parent.title,
-                      dueDate: parent.dueDate,
-                      ref: typeof parent.meta === 'object' && parent.meta?.ref ? String(parent.meta.ref) : undefined,
-                    };
-                  }
-                }
-                taskContext = {
-                  title: task.title,
-                  description: task.description,
-                  kind: task.kind,
-                  dueDate: task.dueDate,
-                  meta: task.meta,
-                  parentTaskId: task.parentTaskId,
-                  appointment,
-                };
-              } else if (task) {
-                logger.warn(
-                  { taskId, taskContactId: task.contactId, contactId: contact.id },
-                  "voiceStreamBrowser: taskId does not belong to contact, ignoring"
-                );
-              }
-            }
-
             const conversation = await getOrCreateActiveConversation(
               contact.id,
               "Browser test call with",
@@ -252,7 +202,7 @@ export function createBrowserVoiceStream(): WebSocketServer {
                 to: (req as any).phone?.to ?? "browser",
                 providerSid: (req as any).phone?.sid ?? null,
                 startedAt,
-                taskId: taskContext ? taskId : null,
+                taskId: taskId ?? null,
                 individualId: contact.ownerId,
                 // the business account this contact is linked to (null for an unlinked contact)
                 businessId: contact.linkedAccountId ?? null,
@@ -266,7 +216,6 @@ export function createBrowserVoiceStream(): WebSocketServer {
               ownerId: contact.ownerId ?? "",
               contactId: contact.id,
               startedAt,
-              confirmBeforeAction: user.confirmBeforeAction,
               send: (msg) => browserWs.send(JSON.stringify(msg)),
               closeSocket: () => browserWs.close(),
               getGemini: () => gemini,
@@ -284,40 +233,15 @@ export function createBrowserVoiceStream(): WebSocketServer {
 
             const ownerInfo = await loadOwnerInfo(user.id);
 
-            // Memory of earlier calls. Needs a linked business account; otherwise (or on any
-            // error) the call simply starts without history.
-            let memoryBlock = "";
-            try {
-              const briefing = await buildBriefing(call.id);
-              // Check if briefing has required individual data before rendering
-              if (briefing.individual && briefing.individual.name) {
-                memoryBlock = renderMemoryBlock(briefing, { timezone: tz });
-                await prisma.call.update({
-                  where: { id: call.id },
-                  data: { briefingVersion: briefing.version, briefingSnapshot: briefing as any },
-                });
-              } else {
-                logger.warn({ callId: call.id }, "voiceStreamBrowser: briefing missing individual data, skipping memory");
-              }
-            } catch (err) {
-              logger.warn({ err, callId: call.id }, "voiceStreamBrowser: no memory briefing, starting without history");
-            }
-
             gemini = await openGeminiLiveSession({
               callId: call.id,
-              claim: !!claim,
               systemInstructionText: languageRule((req as any).phone?.language) + buildAgentCallSystemInstruction({
-                individualName: user.name || '',
-                businessName: contact.name || '',
+                policyholderName: user.name || '',
+                insurerName: contact.name || '',
                 direction: "outbound",
                 knowledgeFacts,
-                taskContext,
                 timezone: tz,
                 ownerInfo,
-                memoryBlock,
-                responseConcise: user.responseConcise,
-                askClarifying: user.askClarifying,
-                confirmBeforeAction: user.confirmBeforeAction,
               }),
               onAudioOut: (pcm24k) => {
                 lifecycle?.noteAudioOut(pcm24k);
@@ -335,7 +259,6 @@ export function createBrowserVoiceStream(): WebSocketServer {
               onDtmf: (req as any).phone?.pressKeys,
               onHandoff: (req as any).phone?.transfer,
               onAskUser: (args) => lifecycle?.onAskUser(args) ?? Promise.resolve('USER_UNAVAILABLE'),
-              onToolCall: (name, args) => lifecycle?.onToolCall(name, args) ?? Promise.resolve({ error: 'calendar_unavailable' }),
               onEndCallRequested: (args) => lifecycle?.onEndCall(args),
               onClosed: () => lifecycle?.onGeminiClosed(),
             });

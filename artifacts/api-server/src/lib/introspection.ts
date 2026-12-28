@@ -7,7 +7,7 @@
 import { prisma } from "@workspace/db-prisma";
 import { isTestMode } from "./testMode";
 
-// Extraction in-flight count (from taskExtraction)
+// Extraction in-flight count (legacy pipeline removed; always 0)
 let extractionInFlightCount = 0;
 
 export function setExtractionInFlightCount(count: number) {
@@ -47,25 +47,9 @@ export async function getPendingQueryCount(): Promise<number> {
   }
 }
 
-// Active holds count
+// Active calendar holds (Google Calendar integration removed; always 0)
 export async function getActiveHoldsCount(): Promise<number> {
-  if (!isTestMode()) {
-    return 0;
-  }
-
-  try {
-    const count = await prisma.calendarEvent.count({
-      where: {
-        summary: {
-          startsWith: 'HOLD:',
-        },
-        status: 'confirmed',
-      },
-    });
-    return count;
-  } catch (error) {
-    return 0;
-  }
+  return 0;
 }
 
 // Scheduler claim counts

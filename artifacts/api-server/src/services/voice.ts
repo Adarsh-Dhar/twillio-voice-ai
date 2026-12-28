@@ -4,8 +4,8 @@
  *
  * Three paths are routed here: `/media/browser` (the in-browser test call —
  * mic in, Gemini Live audio out; in-app only by design (see callScheduler.ts header);
- * no phone numbers or carriers), `/media/service` (real calls to service accounts),
- * `/presence` (live presence registry), and `/notifications` (server → browser push,
+ * no phone numbers or carriers), `/presence` (live presence registry), and
+ * `/notifications` (server → browser push,
  * used by services/callScheduler.ts to tell an open tab a task's due date has arrived).
  * Route by `req.url` here rather than having each transport register its own
  * `server.on("upgrade", ...)` listener — every listener sees every upgrade
@@ -17,7 +17,6 @@ import type { Server } from "http";
 import type { IncomingMessage } from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import { createBrowserVoiceStream } from "./voiceStreamBrowser";
-import { createServiceVoiceStream } from "./voiceStreamService";
 import { createNotificationsStream } from "./notifications";
 import { registerPresence, unregisterPresence } from "./presence";
 import { logger } from "../lib/logger";
@@ -65,7 +64,6 @@ function extractUserId(req: IncomingMessage): string | null {
 
 export function attachVoiceStreams(server: Server) {
   const browserWss = createBrowserVoiceStream();
-  const serviceWss = createServiceVoiceStream();
   const notificationsWss = createNotificationsStream();
 
   const twilioWss = createTwilioStream(browserWss);
@@ -75,12 +73,11 @@ export function attachVoiceStreams(server: Server) {
 
   // Increase max listeners to prevent EventEmitter warnings
   browserWss.setMaxListeners(50);
-  serviceWss.setMaxListeners(50);
   notificationsWss.setMaxListeners(50);
   presenceWss.setMaxListeners(50);
 
   // Attach heartbeat to all WebSocket servers (S2)
-  for (const w of [browserWss, serviceWss, notificationsWss, presenceWss]) attachHeartbeat(w);
+  for (const w of [browserWss, notificationsWss, presenceWss]) attachHeartbeat(w);
 
   // Handle presence connections
   presenceWss.on("connection", (ws: WebSocket, req: any) => {
@@ -129,12 +126,6 @@ export function attachVoiceStreams(server: Server) {
     if (pathname === "/media/browser") {
       logger.info({ userId }, "Handling /media/browser WebSocket upgrade");
       browserWss.handleUpgrade(req, socket, head, (ws) => browserWss.emit("connection", ws, req));
-      return;
-    }
-
-    if (pathname === "/media/service") {
-      logger.info({ userId }, "Handling /media/service WebSocket upgrade");
-      serviceWss.handleUpgrade(req, socket, head, (ws) => serviceWss.emit("connection", ws, req));
       return;
     }
 

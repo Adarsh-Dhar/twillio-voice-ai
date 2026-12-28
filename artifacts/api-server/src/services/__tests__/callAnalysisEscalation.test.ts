@@ -85,7 +85,7 @@ describe('analyzeCallForEscalation with a real DB', () => {
 
     expect(generateOrchestratorText).toHaveBeenCalledTimes(1);
     const arg = vi.mocked(generateOrchestratorText).mock.calls[0][0];
-    expect(arg.turns[0].content).toContain('CONTACT: We need a deposit.');
+    expect(arg.turns[0].content).toContain('INSURER: We need a deposit.');
     const after = await prisma.call.findUnique({ where: { id: call.id } });
     expect(after?.isEnoughKnowledge).toBe(true);
     expect(after?.outcome).toBe('info_gathered');
@@ -177,7 +177,7 @@ describe('analyzeCallForEscalation with a real DB', () => {
 
     const query = await prisma.query.findFirst({ where: { callId: call.id } });
     expect(query).not.toBeNull();
-    expect(query?.question).toBe('What is the gate code?');
+    expect(query?.question).toBe('What is the building access?');
     // knowledgeKey is set by normalizeKnowledgeKey, may be null for some inputs
     expect(query?.knowledgeCategory).toBe('fact');
   });

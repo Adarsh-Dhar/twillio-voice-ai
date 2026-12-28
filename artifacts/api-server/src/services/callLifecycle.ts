@@ -1,27 +1,18 @@
 import { prisma } from "@workspace/db-prisma";
-import { scheduleExtraction } from "./taskExtraction";
 import { updateClaimFromCall } from "./claimRecord";
 import { analyzeCallForEscalation } from "./callAnalysis";
 import { askUserDuringCall, rejectLiveQueries } from "./liveEscalation";
 import { normalizeEndCallArgs } from "./endCallArgs";
 import { logger } from "../lib/logger";
 import { computeNextAttempt, MAX_ATTEMPTS } from "./schedulerPolicy";
-import { getOrCreateRelationship, ingestMessage, scheduleConsolidation } from "./memory";
 import { broadcastCallExhausted } from "./notifications";
-import { recordIntroOutcome } from "./introCall";
-import { applyPostCallTasks } from "./postCallTasks";
-import { createCallCalendarTools, isCalendarTool } from "./callCalendarTools";
-import { createCallApproval, type ApprovalRuleLite } from "./approvalRules";
 import { requestHandoff, handoffToolResponse, endLiveHandoff, closeCallHandoffs, type HandoffRequestInfo } from "./handoff";
-import { scoreCall, extractLessonsFromCall } from "./callQuality";
-import { notifyAgentCallDone } from "./ownerDigest";
 
 export interface EndCallArgs {
   outcome: "booked" | "rescheduled" | "cancelled" | "info_gathered" | "needs_user" | "failed";
   summary: string;
   confirmedAt?: string;
   confirmationRef?: string;
-  followUps?: Array<{ kind: "bring"|"pay"|"submit"|"follow_up"; title: string; dueAt?: string; details?: string }>;
 }
 
 /**
@@ -47,9 +38,6 @@ export async function applyCallOutcomeToTask(callId: string): Promise<void> {
   if (!call || !call.taskId) {
     return;
   }
-
-  // Intro-call bookkeeping: a no-op for every other task.
-  await recordIntroOutcome(call.taskId, call.outcome);
 
   const now = new Date();
   const outcome = call.outcome;
@@ -100,8 +88,7 @@ export async function applyCallOutcomeToTask(callId: string): Promise<void> {
         },
       });
       logger.info({ callId, taskId: call.taskId, outcome, attempts: newAttempts }, "callLifecycle: task exhausted");
-      await recordIntroOutcome(call.taskId, "final_failure");
-      
+
       // Notify owner about exhaustion
       if (call.individualId && task?.contactId) {
         const taskDetails = await prisma.task.findUnique({
@@ -141,14 +128,8 @@ export function createCallLifecycle(opts: {
   ownerId: string;
   contactId: string;
   startedAt: Date;
-  /** Owner has agent mode on: nobody is watching, so ask_user must not block the live call. */
-  agentMode?: boolean;
-  /** Standing approval rules (agent mode). Loaded once when the call starts. */
-  approvalRules?: ApprovalRuleLite[];
   ownerTz?: string;
   contactName?: string;
-  /** Owner preference: ask before taking action. */
-  confirmBeforeAction?: boolean;
   /** Owner preference: how long to wait for response (seconds). */
   ownerResponseTimeoutSec?: number;
   /** The room forwards a handoff request to owner sockets already inside the call. */
@@ -161,25 +142,6 @@ export function createCallLifecycle(opts: {
   let audioEndsAt = Date.now();
   let ended = false;
   let turnLogQueue: Promise<void> = Promise.resolve();
-  let relationshipId: string | null = null;
-  let turnIndex = 0;
-
-  const approval = createCallApproval({
-    callId: opts.callId,
-    ownerId: opts.ownerId,
-    agentMode: opts.agentMode === true,
-    tz: opts.ownerTz ?? process.env.DEFAULT_TIMEZONE ?? "UTC",
-    rules: opts.approvalRules ?? [],
-    confirmBeforeAction: opts.confirmBeforeAction,
-  });
-
-  const calendarTools = createCallCalendarTools({
-    callId: opts.callId,
-    ownerId: opts.ownerId,
-    contactId: opts.contactId,
-    // Only gate in agent mode; with the owner on the line ask_user still decides.
-    approval: opts.agentMode === true ? approval.slot : undefined,
-  });
 
   // Seconds the owner spent live on this call; > 0 means a human did part of the work.
   let handoffLiveSec = 0;
@@ -209,56 +171,18 @@ export function createCallLifecycle(opts: {
     const currentConversationId = opts.conversationId;
     const currentCallId = opts.callId;
 
-    // Get or create relationship on first turn
-    if (!relationshipId) {
-      try {
-        const call = await prisma.call.findUnique({
-          where: { id: currentCallId },
-          select: { individualId: true, businessId: true, contactId: true },
-        });
-        if (call?.individualId && call?.businessId) {
-          const relationship = await getOrCreateRelationship({
-            individualId: call.individualId,
-            businessId: call.businessId,
-            contactId: call.contactId,
-          });
-          relationshipId = relationship.id;
-        }
-      } catch (err) {
-        logger.error({ err, callId: currentCallId }, "callLifecycle: failed to get relationship");
-      }
-    }
-
     turnLogQueue = turnLogQueue
       .then(async () => {
-        if (relationshipId) {
-          // Phase 2: Use ingest service with seq and speaker
-          await ingestMessage({
-            relationshipId,
-            callId: currentCallId,
-            turnIndex,
+        await prisma.message.create({
+          data: {
             role,
             content,
             time: "Now",
             conversationId: currentConversationId,
-          });
-          turnIndex++;
-        } else {
-          // Fallback: old way without relationship
-          await prisma.message.create({
-            data: {
-              role,
-              content,
-              time: "Now",
-              conversationId: currentConversationId,
-              callId: currentCallId,
-            },
-          });
-        }
+            callId: currentCallId,
+          },
+        });
       })
-      // Deliberately NO scheduleExtraction here: extracting mid-call acts on
-      // half-finished conversations (tasks + Calendar events from a sentence
-      // the contact is about to correct). end() schedules it once.
       .catch((err) => {
         logger.error({ err, role, currentConversationId }, "callLifecycle: failed to log turn");
       });
@@ -290,7 +214,7 @@ export function createCallLifecycle(opts: {
     await closeCallHandoffs(opts.callId).catch(() => {});
     const ownerTookOver = handoffLiveSec > 0;
 
-    // If the owner spoke to the business live and the agent never reported an outcome, the human
+    // If the owner spoke to the insurer live and the agent never reported an outcome, the human
     // dealt with it: record that instead of letting the analysis call it a failed attempt. The
     // human part of the call is not transcribed, so there is nothing for the analysis to read.
     const outcome: string | undefined = args?.outcome ?? (ownerTookOver ? "info_gathered" : undefined);
@@ -318,7 +242,7 @@ export function createCallLifecycle(opts: {
           disconnectedBy: by,
           outcome,
           outcomeSummary,
-          autonomous: opts.agentMode === true,
+          autonomous: false,
           confirmedAt: args?.confirmedAt ? new Date(args.confirmedAt) : null,
           confirmationRef: args?.confirmationRef,
         },
@@ -348,33 +272,6 @@ export function createCallLifecycle(opts: {
     await applyCallOutcomeToTask(opts.callId).catch((err) =>
       logger.error({ err, callId: opts.callId }, "callLifecycle: failed to apply outcome to task")
     );
-
-    // The hold matching the confirmed time becomes the appointment's event; the rest are deleted.
-    let adoptedEventId: string | undefined;
-    try {
-      const post = await applyPostCallTasks(opts.callId, args?.followUps, { holds: calendarTools.activeHolds() });
-      adoptedEventId = post?.adoptedEventId;
-    } catch (err) {
-      logger.error({ err, callId: opts.callId }, "callLifecycle: post-call tasks failed");
-    }
-    await calendarTools.releaseHolds(adoptedEventId).catch((err) =>
-      logger.error({ err, callId: opts.callId }, "callLifecycle: failed to release calendar holds")
-    );
-
-    // Phase 3: Schedule consolidation for post-call memory processing
-    scheduleConsolidation(opts.callId);
-
-    // Extract tasks/knowledge once, from the complete transcript, after the call.
-    // (Extracting per turn would run mid-call on partial context.)
-    scheduleExtraction(opts.conversationId);
-
-    // Fire and forget: neither may delay hanging up or ever fail the call.
-    void scoreCall(opts.callId)
-      .then(() => extractLessonsFromCall(opts.callId))
-      .catch((err) => logger.error({ err, callId: opts.callId }, "callLifecycle: quality scoring or lesson extraction failed"));
-    if (opts.agentMode) {
-      void notifyAgentCallDone(opts.callId).catch((err) => logger.error({ err, callId: opts.callId }, "callLifecycle: per-call notice failed"));
-    }
   }
 
   async function onGeminiClosed() {
@@ -387,25 +284,9 @@ export function createCallLifecycle(opts: {
       conversationId: opts.conversationId,
       contactId: opts.contactId,
       ownerId: opts.ownerId,
-      nonBlocking: opts.agentMode === true,
       ...args,
       timeoutMs: opts.ownerResponseTimeoutSec ? opts.ownerResponseTimeoutSec * 1000 : undefined,
     });
-  }
-
-  /** check_availability / hold_slot / check_approval. Capped at 8 s so a slow Google call can't leave dead air. */
-  async function onToolCall(name: string, args: unknown): Promise<unknown> {
-    if (name === "check_approval") return approval.handle(args);
-    if (!isCalendarTool(name)) return { error: "unknown tool" };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<unknown>((resolve) => {
-      timer = setTimeout(() => resolve({ error: "calendar_unavailable" }), 8000);
-    });
-    try {
-      return await Promise.race([calendarTools.handle(name, args), timeout]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
   }
 
   /** request_human_handoff: waits for the owner (HANDOFF_TIMEOUT_MS), then tells the model what happened. */
@@ -438,7 +319,6 @@ export function createCallLifecycle(opts: {
     end,
     onGeminiClosed,
     onAskUser,
-    onToolCall,
     onHandoff,
     onHandoffEnded,
   };

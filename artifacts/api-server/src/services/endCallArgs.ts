@@ -1,8 +1,6 @@
 import type { EndCallArgs } from "./callLifecycle";
 
 export const END_CALL_OUTCOMES = ["booked", "rescheduled", "cancelled", "info_gathered", "needs_user", "failed"] as const;
-const FOLLOW_UP_KINDS = ["bring", "pay", "submit", "follow_up"] as const;
-const MAX_FOLLOW_UPS = 20;
 
 const str = (v: unknown, max: number): string | undefined =>
   typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
@@ -19,7 +17,6 @@ function validDate(v: unknown): Date | undefined {
  * - summary not a string                -> stringified/truncated, or a placeholder
  * - confirmedAt unparseable             -> dropped
  * - booked/rescheduled without a valid FUTURE confirmedAt -> downgraded to needs_user
- * - followUps not an array / too many   -> sanitised and capped
  */
 export function normalizeEndCallArgs(raw: unknown, now: Date = new Date()): EndCallArgs {
   const a = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
@@ -41,17 +38,5 @@ export function normalizeEndCallArgs(raw: unknown, now: Date = new Date()): EndC
     summary = `${summary} [downgraded: no valid future confirmation time]`.slice(0, 2000);
   }
 
-  const followUps = Array.isArray(a.followUps)
-    ? a.followUps
-        .slice(0, MAX_FOLLOW_UPS)
-        .filter((f: any) => f && (FOLLOW_UP_KINDS as readonly string[]).includes(f.kind) && str(f.title, 200))
-        .map((f: any) => ({
-          kind: f.kind,
-          title: str(f.title, 200)!,
-          dueAt: validDate(f.dueAt)?.toISOString(),
-          details: str(f.details, 1000),
-        }))
-    : undefined;
-
-  return { outcome, summary, confirmedAt, confirmationRef: str(a.confirmationRef, 200), followUps };
+  return { outcome, summary, confirmedAt, confirmationRef: str(a.confirmationRef, 200) };
 }
