@@ -45,7 +45,7 @@ export interface ClaimSnapshot {
   } | null;
   files: { id: string; filename: string; documentType: string | null; processingStatus: string }[];
   evidence: { id: string; code: string; title: string; status: string; responsiblePartyId: string | null }[];
-  facts: { factKey: string; normalizedValue: string | null }[];
+  facts: { factKey: string; normalizedValue: string | null; verificationStatus?: string | null }[];
   parties: { id: string; role: string; name: string }[];
   disputes: { id: string; status: string }[];
 }

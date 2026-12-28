@@ -2,6 +2,7 @@ import { Router, type IRouter } from "express";
 import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
 import { scheduleReadinessReassessment } from "../services/readiness/readinessEngine";
+import { enqueueWorkflowEvent } from "../services/workflows/workflowEventService";
 
 // Mounted at /claims/:claimId/evidence — res.locals.claim is set by the parent router.
 const router: IRouter = Router({ mergeParams: true });
@@ -22,6 +23,27 @@ function event(claimId: string, summary: string, data: Record<string, unknown>) 
   return prisma.claimEvent.create({
     data: { claimId, type: "edit", summary, data: { source: "user", ...data } },
   });
+}
+
+/**
+ * When every evidence requirement reaches a terminal-good state
+ * (verified / not_applicable), emit the durable evidence.all_verified event.
+ * `triggerId` keeps the idempotency key unique per triggering requirement.
+ */
+async function maybeEmitAllVerified(claimId: string, triggerId: string) {
+  const outstanding = await prisma.claimEvidenceRequirement.count({
+    where: { claimId, status: { notIn: ["verified", "not_applicable"] } },
+  });
+  if (outstanding > 0) return;
+  const total = await prisma.claimEvidenceRequirement.count({ where: { claimId } });
+  if (total === 0) return;
+  await enqueueWorkflowEvent(prisma, {
+    claimId,
+    type: "evidence.all_verified",
+    source: "system",
+    idempotencyKey: `evidence.all_verified:${claimId}:${triggerId}`,
+    payload: { requirementCount: total },
+  }).catch((err) => console.error("evidence.all_verified enqueue failed", err));
 }
 
 router.get("/", asyncHandler(async (_req, res) => {
@@ -81,6 +103,9 @@ router.patch("/:id", asyncHandler(async (req, res) => {
     evidenceId: updated.id, changes: Object.keys(data),
   });
   if (data.status !== undefined) scheduleReadinessReassessment(res.locals.claim.id, "evidence.updated");
+  if (data.status === "verified" || data.status === "not_applicable") {
+    await maybeEmitAllVerified(res.locals.claim.id, updated.id);
+  }
   res.json(updated);
 }, "Failed to update evidence requirement"));
 
@@ -144,6 +169,7 @@ router.post("/:id/verify", asyncHandler(async (req, res) => {
     },
   });
   await event(res.locals.claim.id, `Evidence verified: ${updated.title}`, { evidenceId: updated.id });
+  await maybeEmitAllVerified(res.locals.claim.id, updated.id);
   scheduleReadinessReassessment(res.locals.claim.id, "evidence.verified");
   res.json(updated);
 }, "Failed to verify evidence"));
@@ -176,6 +202,7 @@ router.post("/:id/not-applicable", asyncHandler(async (req, res) => {
     },
   });
   await event(res.locals.claim.id, `Evidence marked not applicable: ${updated.title}`, { evidenceId: updated.id });
+  await maybeEmitAllVerified(res.locals.claim.id, updated.id);
   scheduleReadinessReassessment(res.locals.claim.id, "evidence.not_applicable");
   res.json(updated);
 }, "Failed to mark evidence not applicable"));

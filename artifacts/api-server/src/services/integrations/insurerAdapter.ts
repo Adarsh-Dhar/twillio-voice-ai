@@ -52,8 +52,28 @@ export interface ClaimSubmissionResponse {
 export interface DocumentSubmissionRequest {
   claimId: string;
   externalClaimId?: string | null;
-  document: { fileId: string; filename: string; mimeType: string };
+  document: {
+    fileId: string;
+    filename: string;
+    mimeType: string;
+    size?: number;
+    sha256?: string;
+    documentType?: string | null;
+    /**
+     * Actual document bytes, supplied by the backend after ownership and
+     * claim-scope verification. Adapters that support direct transfer
+     * (e.g. multipart) use this; it is never populated from client input.
+     */
+    content?: Buffer;
+    /**
+     * An approved secure-transfer reference the partner can dereference.
+     * Callers must never pass arbitrary external URLs.
+     */
+    secureReference?: string | null;
+  };
   documentType?: string | null;
+  /** Retry-safe idempotency key where the partner API supports one. */
+  idempotencyKey?: string;
 }
 export interface DocumentSubmissionResponse {
   supported: boolean;

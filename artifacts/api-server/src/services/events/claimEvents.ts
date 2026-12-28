@@ -1,4 +1,4 @@
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 
 export type ClaimEventType =
   | "created" | "edit" | "analysis" | "update"
@@ -11,8 +11,9 @@ export async function recordClaimEvent(opts: {
   type: ClaimEventType | string;
   summary: string;
   data?: Record<string, unknown>;
-}) {
-  return prisma.claimEvent.create({
+}, client?: Prisma.TransactionClient) {
+  const db = (client ?? prisma) as typeof prisma;
+  return db.claimEvent.create({
     data: {
       claimId: opts.claimId,
       type: opts.type,

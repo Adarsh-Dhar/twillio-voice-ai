@@ -13,8 +13,19 @@ export const CLAIM_TOOLS = [
   "assess_claim_readiness",
   "compare_policy_versions",
   "get_insurer_capabilities",
+  "get_external_claim_status",
   "get_workflow_status",
+  "get_workflow_history",
+  "get_sla_deadlines",
   "get_escalation_recommendations",
+  "recommend_next_action",
+  "get_valuation_benchmarks",
+  "get_party_responsibilities",
+  "list_document_requests",
+  "get_document_requests",
+  "get_coordination_status",
+  "prepare_escalation",
+  "prepare_document_request",
 ] as const;
 
 export type ClaimToolName = (typeof CLAIM_TOOLS)[number];
@@ -33,19 +44,32 @@ export const READ_ONLY_TOOLS: ReadonlySet<ClaimToolName> = new Set([
   "assess_claim_readiness",
   "compare_policy_versions",
   "get_insurer_capabilities",
+  "get_external_claim_status",
   "get_workflow_status",
+  "get_workflow_history",
+  "get_sla_deadlines",
   "get_escalation_recommendations",
+  "recommend_next_action",
+  "get_valuation_benchmarks",
+  "get_party_responsibilities",
+  "list_document_requests",
+  "get_document_requests",
+  "get_coordination_status",
 ]);
 
+/** Tools that create proposals/drafts requiring explicit user approval. */
 export const PROPOSED_ACTION_TOOLS: ReadonlySet<ClaimToolName> = new Set([
   "propose_claim_action",
   "draft_claim_appeal",
+  "prepare_escalation",
+  "prepare_document_request",
 ]);
 
 /**
  * Consequential tools would perform external side effects (calls, submissions,
- * document sharing). None exist yet — this set exists so the permission model
- * is explicit and any future addition is gated behind approval.
+ * document sharing, appeals). None exist yet — this set exists so the
+ * permission model is explicit and any future addition is gated behind
+ * approval.
  */
 export const CONSEQUENTIAL_TOOLS: ReadonlySet<ClaimToolName> = new Set([]);
 

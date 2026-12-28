@@ -8,8 +8,11 @@ import { comparePolicyVersions } from "../policies/policyComparator";
 import { getLatestAssessment, runReadinessAssessment } from "../readiness/readinessEngine";
 import { getClaimCapabilities } from "../integrations/integrationManager";
 import { getPartyResponsibilities } from "../coordination/partyDirectory";
-import { getWorkflowStatus } from "../workflows/workflowHistory";
-import { findEscalations } from "../workflows/escalationEngine";
+import { getCoordinationTimeline } from "../coordination/coordinationTimeline";
+import { listDocumentRequests, createDocumentRequest } from "../coordination/documentRequests";
+import { getWorkflowStatus, getWorkflowHistory } from "../workflows/workflowHistory";
+import { findEscalations, prepareEscalations } from "../workflows/escalationEngine";
+import { findBenchmarks } from "../valuation/benchmarkRetriever";
 import type { ClaimContext } from "./claimContext";
 
 export interface Citation {
@@ -353,6 +356,176 @@ export async function executeClaimTool(
     case "get_escalation_recommendations": {
       const escalations = await findEscalations(claimId);
       return { ok: true, data: { escalations, note: "These are recommendations only — approving them creates actions; external contact still needs your authorization." }, citations: [{ type: "event" as const, id: claimId, label: `${escalations.length} escalation candidate(s)` }] };
+    }
+
+    case "get_external_claim_status": {
+      const refs = await prisma.externalClaimReference.findMany({
+        where: { claimId },
+        include: { integration: { select: { id: true, adapterKey: true, integrationType: true, status: true } } },
+        orderBy: { updatedAt: "desc" },
+      });
+      return {
+        ok: true,
+        data: refs.length ? refs : { references: [], note: "No external claim references — the claim has not been synchronized with an insurer integration" },
+        citations: refs.slice(0, 5).map((r) => ({ type: "party" as const, id: r.id, label: `External ref ${r.externalClaimId} (${r.externalStatus ?? "unknown"})` })),
+      };
+    }
+
+    case "get_workflow_history": {
+      const history = await getWorkflowHistory(claimId);
+      return {
+        ok: true,
+        data: history,
+        citations: [{ type: "event" as const, id: claimId, label: `${history.instances.length} workflow instance(s)` }],
+      };
+    }
+
+    case "get_sla_deadlines": {
+      const clocks = await prisma.sLAClock.findMany({
+        where: { claimId, status: { in: ["running", "paused", "breached"] } },
+        orderBy: { dueAt: "asc" },
+        take: 50,
+      });
+      return {
+        ok: true,
+        data: clocks,
+        citations: clocks.slice(0, 10).map((c) => ({ type: "event" as const, id: c.id, label: `SLA: ${c.label ?? "step"} — ${c.status} (due ${c.dueAt.toISOString()})` })),
+      };
+    }
+
+    case "recommend_next_action": {
+      // Deterministic recommendation from actual claim state — read-only.
+      const [latest, escalations, overdue, requests] = await Promise.all([
+        getLatestAssessment(claimId),
+        findEscalations(claimId),
+        prisma.claimAction.findMany({
+          where: { claimId, status: { in: ["proposed", "active", "blocked"] }, OR: [{ dueAt: { lt: new Date() } }, { dueAt: null }] },
+          orderBy: { dueAt: "asc" },
+          take: 10,
+        }),
+        prisma.documentRequest.findMany({
+          where: { claimId, status: { in: ["pending", "shared"] } },
+          orderBy: { dueAt: "asc" },
+          take: 10,
+        }),
+      ]);
+      const suggestions: { action: string; reason: string; source: string }[] = [];
+      if (latest && latest.blockerCount > 0) {
+        suggestions.push({ action: "resolve_readiness_blockers", reason: `${latest.blockerCount} readiness blocker(s) on assessment v${latest.assessmentVersion}`, source: `assessment:${latest.id}` });
+      }
+      for (const e of escalations.slice(0, 3)) {
+        suggestions.push({ action: e.kind === "sla_breach" ? "escalate_sla_breach" : "follow_up_deadline", reason: e.title, source: "escalation_engine" });
+      }
+      if (overdue.length > 0) {
+        suggestions.push({ action: "complete_overdue_actions", reason: `${overdue.length} open action(s) past due or undated`, source: "claim_actions" });
+      }
+      if (requests.length > 0) {
+        suggestions.push({ action: "chase_document_requests", reason: `${requests.length} document request(s) still awaiting external upload`, source: "document_requests" });
+      }
+      if (suggestions.length === 0) {
+        suggestions.push({ action: "none", reason: "No blockers, breaches or overdue items detected — the claim is on track.", source: "claim_state" });
+      }
+      return {
+        ok: true,
+        data: { suggestions, readinessStatus: latest?.readinessStatus ?? null },
+        citations: [
+          ...(latest ? [{ type: "event" as const, id: latest.id, label: `Readiness v${latest.assessmentVersion}` }] : []),
+          ...overdue.slice(0, 3).map((a) => ({ type: "action" as const, id: a.id, label: a.title })),
+        ],
+      };
+    }
+
+    case "get_valuation_benchmarks": {
+      const procedureCode = typeof args.procedureCode === "string" ? args.procedureCode : null;
+      if (procedureCode) {
+        const benchmarks = await findBenchmarks({ procedureCode });
+        return {
+          ok: true,
+          data: { procedureCode, benchmarks, note: "Only approved, in-date authoritative datasets are returned." },
+          citations: benchmarks.slice(0, 5).map((b, i) => ({ type: "policy" as const, id: `bench-${i}`, label: `Benchmark ${b.procedureCode} — ${b.source} (${b.sourceReliability})` })),
+        };
+      }
+      const run = await prisma.valuationRun.findFirst({
+        where: { claimId, status: "completed" },
+        orderBy: { createdAt: "desc" },
+      });
+      const result = (run?.result ?? null) as { items?: { benchmarks?: unknown[] }[] } | null;
+      const benchmarks = (result?.items ?? []).flatMap((i) => i.benchmarks ?? []);
+      return {
+        ok: true,
+        data: {
+          valuationRunId: run?.id ?? null,
+          benchmarks: benchmarks.slice(0, 20),
+          note: run ? "Benchmarks attached to the latest valuation run." : "No completed valuation run yet — pass {\"procedureCode\": \"...\"} to query benchmarks directly.",
+        },
+        citations: run ? [{ type: "event" as const, id: run.id, label: "Latest valuation run" }] : [],
+      };
+    }
+
+    case "get_party_responsibilities": {
+      const responsibilities = await getPartyResponsibilities(claimId);
+      return {
+        ok: true,
+        data: responsibilities,
+        citations: responsibilities.slice(0, 10).map((p) => ({ type: "party" as const, id: p.partyId, label: `${p.role}: ${p.name}` })),
+      };
+    }
+
+    case "list_document_requests":
+    case "get_document_requests": {
+      const requests = await listDocumentRequests(claimId);
+      return {
+        ok: true,
+        data: requests,
+        citations: requests.slice(0, 10).map((r) => ({ type: "evidence" as const, id: r.id, label: `Request: ${r.title} (${r.status})` })),
+      };
+    }
+
+    case "get_coordination_status": {
+      const [timeline, responsibilities, requests] = await Promise.all([
+        getCoordinationTimeline(claimId, 25),
+        getPartyResponsibilities(claimId),
+        listDocumentRequests(claimId),
+      ]);
+      return {
+        ok: true,
+        data: { timeline, responsibilities, openRequests: requests.filter((r) => ["pending", "shared"].includes(r.status)) },
+        citations: timeline.slice(0, 10).map((t) => ({ type: "event" as const, id: t.id, label: t.label })),
+      };
+    }
+
+    case "prepare_escalation": {
+      const result = await prepareEscalations(claimId, ownerId);
+      return {
+        ok: true,
+        data: { proposed: result.proposed, candidates: result.candidates, note: "Escalation actions were proposed for your approval — nothing was sent externally." },
+        citations: [{ type: "event" as const, id: claimId, label: `${result.proposed} escalation action(s) proposed` }],
+      };
+    }
+
+    case "prepare_document_request": {
+      const title = String(args.title ?? "").trim();
+      if (!title) return { ok: false, citations: [], error: "title is required" };
+      const partyId = typeof args.partyId === "string" ? args.partyId : null;
+      if (partyId) {
+        const party = await prisma.claimParty.findFirst({ where: { id: partyId, claimId } });
+        if (!party) return { ok: false, citations: [], error: "Party not found on this claim" };
+      }
+      const dueAt = typeof args.dueAt === "string" && !Number.isNaN(new Date(args.dueAt).getTime()) ? new Date(args.dueAt) : null;
+      const request = await createDocumentRequest({
+        claimId,
+        partyId,
+        title: title.slice(0, 300),
+        description: typeof args.description === "string" ? args.description.slice(0, 5000) : null,
+        documentType: typeof args.documentType === "string" ? args.documentType : null,
+        dueAt,
+        requestedBy: ownerId,
+      });
+      return {
+        ok: true,
+        data: { requestId: request.id, status: request.status, note: "Document request created. Generate a secure share link from the Coordination tab to send it." },
+        citations: [{ type: "evidence" as const, id: request.id, label: `Request: ${request.title}` }],
+      };
     }
 
     case "draft_claim_appeal": {

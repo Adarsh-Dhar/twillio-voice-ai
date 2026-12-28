@@ -1,4 +1,4 @@
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 import type { ClaimSnapshot } from "../readiness/readinessRules";
 
 /**
@@ -15,7 +15,9 @@ export interface StepCondition {
 export async function evaluateStepConditions(
   conditions: unknown,
   claimId: string,
+  client?: Prisma.TransactionClient,
 ): Promise<{ satisfied: boolean; details: Record<string, unknown> }> {
+  const db = (client ?? prisma) as typeof prisma;
   if (!conditions || typeof conditions !== "object") {
     return { satisfied: true, details: { reason: "no conditions" } };
   }
@@ -23,7 +25,7 @@ export async function evaluateStepConditions(
   const details: Record<string, unknown> = {};
 
   if ("readinessStatus" in cond) {
-    const latest = await prisma.claimReadinessAssessment.findFirst({
+    const latest = await db.claimReadinessAssessment.findFirst({
       where: { claimId },
       orderBy: { assessmentVersion: "desc" },
       select: { readinessStatus: true },
@@ -35,7 +37,7 @@ export async function evaluateStepConditions(
   }
 
   if ("noBlockers" in cond && cond.noBlockers === true) {
-    const latest = await prisma.claimReadinessAssessment.findFirst({
+    const latest = await db.claimReadinessAssessment.findFirst({
       where: { claimId },
       orderBy: { assessmentVersion: "desc" },
       select: { blockerCount: true },
@@ -45,8 +47,8 @@ export async function evaluateStepConditions(
   }
 
   if ("allEvidenceVerified" in cond && cond.allEvidenceVerified === true) {
-    const outstanding = await prisma.claimEvidenceRequirement.count({
-      where: { claimId, status: { in: ["missing", "requested", "rejected"] } },
+    const outstanding = await db.claimEvidenceRequirement.count({
+      where: { claimId, status: { in: ["missing", "requested", "uploaded", "rejected"] } },
     });
     details.outstandingEvidence = outstanding;
     if (outstanding > 0) return { satisfied: false, details };

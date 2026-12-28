@@ -24,7 +24,7 @@ export async function getWorkflowStatus(claimId: string) {
     where: { claimId, status: "active" },
     orderBy: { startedAt: "desc" },
     include: {
-      definition: { select: { name: true, claimType: true } },
+      definition: { select: { name: true, claimType: true, steps: { orderBy: { sequence: "asc" } } } },
       steps: true,
     },
   });
@@ -39,7 +39,11 @@ export async function getWorkflowStatus(claimId: string) {
       status: instance.status,
       currentStage: instance.currentStage,
       startedAt: instance.startedAt,
-      definition: instance.definition,
+      definition: {
+        name: instance.definition.name,
+        claimType: instance.definition.claimType,
+        steps: instance.definition.steps,
+      },
     },
     steps: instance.steps.map((s) => ({
       stepCode: s.stepCode,

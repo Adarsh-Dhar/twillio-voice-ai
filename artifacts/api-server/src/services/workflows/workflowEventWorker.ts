@@ -1,0 +1,140 @@
+import { prisma } from "@workspace/db-prisma";
+import { logger } from "../../lib/logger";
+import { processWorkflowEvent } from "./workflowEngine";
+import { isWorkflowEventSource, isWorkflowEventType } from "./workflowEventTypes";
+
+/**
+ * Workflow event worker. Claims pending WorkflowEventOutbox rows with
+ * SELECT ... FOR UPDATE SKIP LOCKED (safe across multiple server instances),
+ * then applies each event through the transactional workflow engine.
+ *
+ * Retries use exponential backoff; rows that exhaust MAX_ATTEMPTS move to
+ * 'dead' for operator inspection rather than being silently dropped.
+ */
+
+const POLL_MS = Number(process.env.WORKFLOW_EVENT_POLL_MS ?? 5_000);
+const BATCH = 20;
+const MAX_ATTEMPTS = 8;
+const STUCK_PROCESSING_MS = 5 * 60_000;
+const BASE_BACKOFF_MS = 30_000;
+const MAX_BACKOFF_MS = 30 * 60_000;
+
+let timer: NodeJS.Timeout | null = null;
+let running = false;
+
+function backoffMs(attempts: number): number {
+  return Math.min(BASE_BACKOFF_MS * 2 ** Math.max(0, attempts - 1), MAX_BACKOFF_MS);
+}
+
+interface OutboxRow {
+  id: string;
+  claimId: string;
+  eventType: string;
+  source: string;
+  payload: unknown;
+  attempts: number;
+}
+
+/** Recover rows stuck in 'processing' after a crash. */
+async function recoverStuck(now: Date) {
+  await prisma.$executeRaw`
+    UPDATE "WorkflowEventOutbox"
+    SET status = 'pending', "claimedAt" = NULL,
+        "availableAt" = ${new Date(now.getTime() + BASE_BACKOFF_MS)},
+        "lastError" = 'processing interrupted'
+    WHERE status = 'processing'
+      AND "claimedAt" < ${new Date(now.getTime() - STUCK_PROCESSING_MS)}
+  `;
+}
+
+async function claimBatch(now: Date): Promise<OutboxRow[]> {
+  return prisma.$transaction(async (tx) => {
+    const selected = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id
+      FROM "WorkflowEventOutbox"
+      WHERE status IN ('pending', 'failed')
+        AND "availableAt" <= ${now}
+        AND attempts < ${MAX_ATTEMPTS}
+      ORDER BY "availableAt" ASC
+      LIMIT ${BATCH}
+      FOR UPDATE SKIP LOCKED
+    `;
+    const ids = selected.map((r) => r.id);
+    if (ids.length === 0) return [];
+    await tx.workflowEventOutbox.updateMany({
+      where: { id: { in: ids }, status: { in: ["pending", "failed"] } },
+      data: { status: "processing", claimedAt: now, attempts: { increment: 1 } },
+    });
+    return tx.workflowEventOutbox.findMany({
+      where: { id: { in: ids }, status: "processing" },
+    });
+  });
+}
+
+async function markProcessed(id: string) {
+  await prisma.workflowEventOutbox.update({
+    where: { id },
+    data: { status: "processed", processedAt: new Date(), claimedAt: null, lastError: null },
+  });
+}
+
+async function markFailed(row: OutboxRow, err: unknown, now: Date) {
+  const message = err instanceof Error ? err.message.slice(0, 500) : "unknown";
+  const exhausted = row.attempts + 1 >= MAX_ATTEMPTS;
+  await prisma.workflowEventOutbox.update({
+    where: { id: row.id },
+    data: exhausted
+      ? { status: "dead", claimedAt: null, lastError: message }
+      : {
+          status: "failed",
+          claimedAt: null,
+          lastError: message,
+          availableAt: new Date(now.getTime() + backoffMs(row.attempts + 1)),
+        },
+  });
+}
+
+export async function runWorkflowEventTick(now = new Date()): Promise<number> {
+  if (running) return 0;
+  running = true;
+  try {
+    await recoverStuck(now);
+    const rows = await claimBatch(now);
+    let processed = 0;
+    for (const row of rows) {
+      try {
+        if (!isWorkflowEventType(row.eventType) || !isWorkflowEventSource(row.source)) {
+          throw new Error(`invalid event type/source: ${row.eventType}/${row.source}`);
+        }
+        await processWorkflowEvent({
+          claimId: row.claimId,
+          type: row.eventType,
+          source: row.source as "user" | "verified" | "system" | "integration",
+          data: (row.payload ?? undefined) as Record<string, unknown> | undefined,
+        });
+        await markProcessed(row.id);
+        processed++;
+      } catch (err) {
+        logger.error({ err, outboxId: row.id, claimId: row.claimId, eventType: row.eventType }, "workflow event processing failed");
+        await markFailed(row, err, now).catch(() => {});
+      }
+    }
+    return processed;
+  } finally {
+    running = false;
+  }
+}
+
+export function startWorkflowEventWorker(): void {
+  if (timer) return;
+  timer = setInterval(() => {
+    runWorkflowEventTick().catch((err) => logger.error({ err }, "workflow event tick failed"));
+  }, POLL_MS);
+  timer.unref();
+  logger.info({ pollMs: POLL_MS }, "workflow event worker started");
+}
+
+export function stopWorkflowEventWorker(): void {
+  if (timer) clearInterval(timer);
+  timer = null;
+}

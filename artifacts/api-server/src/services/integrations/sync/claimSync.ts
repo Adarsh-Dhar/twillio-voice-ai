@@ -7,6 +7,7 @@ import { mapClaimPayload, mapExternalStatus } from "../normalization/statusMappe
 import { normalizeResponse } from "../normalization/responseMapper";
 import { withRetry } from "./integrationRetries";
 import { recordClaimEvent } from "../../events/claimEvents";
+import { enqueueWorkflowEvent } from "../../workflows/workflowEventService";
 import { logger } from "../../../lib/logger";
 
 /**
@@ -128,6 +129,8 @@ export async function syncClaimStatus(opts: {
     });
 
     // Surface status changes on the claim timeline.
+    const previousMapped = ref?.externalStatus ? mapExternalStatus(ref.externalStatus) : null;
+    const statusChanged = !ref || previousMapped !== mappedStatus;
     if (ref?.externalStatus && ref.externalStatus !== (result.rawStatus ?? mappedStatus)) {
       await recordClaimEvent({
         claimId: opts.claimId,
@@ -135,6 +138,42 @@ export async function syncClaimStatus(opts: {
         summary: `Insurer status updated: ${ref.externalStatus} → ${result.rawStatus ?? mappedStatus}`,
         data: { source: "integration", integrationId: integration.id, externalStatus: result.rawStatus ?? mappedStatus },
       }).catch(() => {});
+    }
+
+    // Verified insurer status feeds the durable workflow pipeline. Only real
+    // status transitions emit events — repeated syncs of the same status are
+    // idempotent via the outbox key.
+    if (statusChanged && mappedStatus !== "unknown") {
+      const eventType =
+        mappedStatus === "under_review" ? "insurer.acknowledged"
+        : ["approved", "partially_approved", "rejected"].includes(mappedStatus) ? "insurer.decision"
+        : mappedStatus === "submitted" ? "claim.submitted"
+        : null;
+      if (eventType) {
+        await enqueueWorkflowEvent(prisma, {
+          claimId: opts.claimId,
+          type: eventType,
+          source: "integration",
+          idempotencyKey: `${eventType}:${opts.claimId}:${integration.id}:${externalClaimId}:${mappedStatus}`,
+          payload: {
+            integrationId: integration.id,
+            externalClaimId,
+            mappedStatus,
+            rawStatus: result.rawStatus ?? null,
+            settlementAmount: normalized.settlementAmount,
+            currency: normalized.currency,
+          },
+        }).catch((err) => logger.warn({ err, claimId: opts.claimId }, "workflow event enqueue failed"));
+      }
+      if (["approved", "partially_approved"].includes(mappedStatus) && normalized.settlementAmount) {
+        await enqueueWorkflowEvent(prisma, {
+          claimId: opts.claimId,
+          type: "settlement.received",
+          source: "integration",
+          idempotencyKey: `settlement.received:${opts.claimId}:${integration.id}:${externalClaimId}:${normalized.settlementAmount}`,
+          payload: { integrationId: integration.id, settlementAmount: normalized.settlementAmount, currency: normalized.currency },
+        }).catch(() => {});
+      }
     }
 
     return { ok: true, status: mappedStatus, externalStatus: result.rawStatus ?? mappedStatus };

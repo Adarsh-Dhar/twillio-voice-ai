@@ -13,6 +13,10 @@ import twilioRouter from "./twilioWebhooks";
 import externalSharesRouter from "./externalShares";
 import integrationsRouter from "./integrations";
 import adminBenchmarksRouter from "./adminBenchmarks";
+import adminInsurersRouter from "./admin/insurers";
+import adminReadinessTemplatesRouter from "./admin/readinessTemplates";
+import adminWorkflowTemplatesRouter from "./admin/workflowTemplates";
+import adminIntegrationMonitoringRouter from "./admin/integrationMonitoring";
 import { requireAuth } from "../lib/authMiddleware";
 import { requireIndividual } from "../lib/roles";
 import { requirePlatformAdmin } from "../lib/platformAdmin";
@@ -40,6 +44,10 @@ router.use("/insurers", requireIndividual, insurersRouter);
 // Policyholders see per-claim capabilities via /claims/:claimId/integrations.
 router.use("/admin/integrations", requirePlatformAdmin, integrationsRouter);
 router.use("/admin/benchmarks", requirePlatformAdmin, adminBenchmarksRouter);
+router.use("/admin/insurers", requirePlatformAdmin, adminInsurersRouter);
+router.use("/admin/readiness/templates", requirePlatformAdmin, adminReadinessTemplatesRouter);
+router.use("/admin/workflows", requirePlatformAdmin, adminWorkflowTemplatesRouter);
+router.use("/admin/integration-monitoring", requirePlatformAdmin, adminIntegrationMonitoringRouter);
 router.use("/calls", requireIndividual, callsRouter);
 // Questions stay mounted: the voice agent escalates live questions to the
 // owner mid-call and LiveQuestionModal answers them through this router.

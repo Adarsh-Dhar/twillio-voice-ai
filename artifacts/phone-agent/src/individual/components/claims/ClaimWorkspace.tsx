@@ -9,9 +9,14 @@ import { PolicyTab } from './tabs/PolicyTab';
 import { ActionsTab } from './tabs/ActionsTab';
 import { PartiesTab } from './tabs/PartiesTab';
 import { DisputesTab } from './tabs/DisputesTab';
+import { ReadinessTab } from './readiness/ReadinessTab';
+import { WorkflowTab } from './workflow/WorkflowTab';
+import { ValuationTab } from './valuation/ValuationTab';
+import { CoordinationTab } from './coordination/CoordinationTab';
+import { IntegrationsTab } from './integrations/IntegrationsTab';
 import { ClaimCopilotPanel } from './copilot/ClaimCopilotPanel';
 
-const TABS = ['overview', 'evidence', 'policy', 'actions', 'parties', 'disputes'] as const;
+const TABS = ['overview', 'readiness', 'workflow', 'valuation', 'coordination', 'integrations', 'evidence', 'policy', 'actions', 'parties', 'disputes'] as const;
 type Tab = (typeof TABS)[number];
 
 export function ClaimWorkspace({ claim, send, busy, reload }: {
@@ -79,6 +84,11 @@ export function ClaimWorkspace({ claim, send, busy, reload }: {
 
         <div className="mt-4">
           {tab === 'overview' && <OverviewTab claim={claim} analysis={analysis} send={send} busy={busy} />}
+          {tab === 'readiness' && <ReadinessTab claim={claim} reload={reload} />}
+          {tab === 'workflow' && <WorkflowTab claim={claim} reload={reload} />}
+          {tab === 'valuation' && <ValuationTab claim={claim} reload={reload} />}
+          {tab === 'coordination' && <CoordinationTab claim={claim} reload={reload} />}
+          {tab === 'integrations' && <IntegrationsTab claim={claim} reload={reload} />}
           {tab === 'evidence' && <EvidenceTab claim={claim} analysis={analysis} reload={reload} />}
           {tab === 'policy' && <PolicyTab claim={claim} />}
           {tab === 'actions' && <ActionsTab claim={claim} reload={reload} />}

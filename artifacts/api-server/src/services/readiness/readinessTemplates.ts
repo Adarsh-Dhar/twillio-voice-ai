@@ -28,7 +28,7 @@ interface TemplateRow {
   insurerDirectoryId: string | null;
 }
 
-function parseRequirements(raw: unknown): RequirementDef[] {
+export function parseRequirements(raw: unknown): RequirementDef[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((r) => typeof r === "object" && r !== null)

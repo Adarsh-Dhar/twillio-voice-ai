@@ -7,6 +7,7 @@ import {
   updateIntegrationStatus,
   supportedAdapterKeys,
 } from "../services/integrations/integrationManager";
+import { recordAdminAudit } from "../lib/adminAudit";
 
 const router: IRouter = Router();
 
@@ -31,6 +32,11 @@ router.post("/", asyncHandler(async (req, res) => {
       credentialReference: typeof req.body?.credentialReference === "string" ? req.body.credentialReference : null,
       credentialType: typeof req.body?.credentialType === "string" ? req.body.credentialType : undefined,
     });
+    await recordAdminAudit({
+      actorId: req.userId ?? "unknown", action: "integration.create",
+      targetType: "InsurerIntegration", targetId: integration.id,
+      detail: { adapterKey: integration.adapterKey, integrationType: integration.integrationType },
+    }).catch(() => {});
     res.status(201).json(integration);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
@@ -54,6 +60,11 @@ router.get("/:id", asyncHandler(async (req, res) => {
 router.patch("/:id/status", asyncHandler(async (req, res) => {
   try {
     const integration = await updateIntegrationStatus(String(req.params.id), String(req.body?.status ?? ""));
+    await recordAdminAudit({
+      actorId: req.userId ?? "unknown", action: "integration.status",
+      targetType: "InsurerIntegration", targetId: integration.id,
+      detail: { status: integration.status },
+    }).catch(() => {});
     res.json(integration);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });

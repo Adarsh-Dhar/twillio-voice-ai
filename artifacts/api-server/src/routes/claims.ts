@@ -29,6 +29,7 @@ import { resolveCallTarget } from "../services/parties/partyResolution";
 import { extractProposedActions } from "../services/actions/actionExtractor";
 import { proposeClaimAction } from "../services/actions/actionService";
 import { scheduleReadinessReassessment } from "../services/readiness/readinessEngine";
+import { enqueueWorkflowEvent } from "../services/workflows/workflowEventService";
 
 // Mounted at /claims (individual accounts only). Every /:claimId route checks ownership.
 const router: IRouter = Router();
@@ -77,22 +78,32 @@ router.post("/", asyncHandler(async (req, res) => {
   if (!contact) { res.status(404).json({ error: "Insurer contact not found" }); return; }
   const { data, error } = details(req.body);
   if (error) { res.status(400).json({ error }); return; }
-  const claim = await prisma.claim.create({
-    data: {
-      ...data,
-      contactId: contact.id,
-      ownerId: req.userId!,
-      events: { create: { type: "created", summary: "Claim created" } },
-      parties: {
-        create: {
-          role: "insurer",
-          name: contact.business ?? contact.name ?? "Insurance company",
-          organization: contact.business ?? null,
-          contactId: contact.id,
-          communicationAllowed: true,
+  const claim = await prisma.$transaction(async (tx) => {
+    const created = await tx.claim.create({
+      data: {
+        ...data,
+        contactId: contact.id,
+        ownerId: req.userId!,
+        events: { create: { type: "created", summary: "Claim created" } },
+        parties: {
+          create: {
+            role: "insurer",
+            name: contact.business ?? contact.name ?? "Insurance company",
+            organization: contact.business ?? null,
+            contactId: contact.id,
+            communicationAllowed: true,
+          },
         },
       },
-    },
+    });
+    // Durable workflow event — committed atomically with the claim.
+    await enqueueWorkflowEvent(tx, {
+      claimId: created.id,
+      type: "claim.created",
+      source: "system",
+      idempotencyKey: `claim.created:${created.id}`,
+    });
+    return created;
   });
   res.status(201).json({ id: claim.id });
 }, "Failed to create claim"));
@@ -144,9 +155,33 @@ router.patch("/:claimId", asyncHandler(async (req, res) => {
   const changes = Object.entries(data).flatMap(([field, to]) =>
     (claim[field] ?? "") === to ? [] : [{ field, from: claim[field] ?? "", to }]);
   if (changes.length) {
-    await prisma.claim.update({
-      where: { id: claim.id },
-      data: { ...data, events: { create: { type: "edit", summary: `You edited ${changes.map((c) => c.field).join(", ")}`, data: { source: "user", changes } } } },
+    const statusChange = changes.find((c) => c.field === "status");
+    const settlementChange = changes.find((c) => c.field === "settlementAmount");
+    await prisma.$transaction(async (tx) => {
+      await tx.claim.update({
+        where: { id: claim.id },
+        data: { ...data, events: { create: { type: "edit", summary: `You edited ${changes.map((c) => c.field).join(", ")}`, data: { source: "user", changes } } } },
+      });
+      // Mirror consequential manual edits into the durable workflow pipeline.
+      if (statusChange?.to === "submitted") {
+        await enqueueWorkflowEvent(tx, {
+          claimId: claim.id, type: "claim.submitted", source: "user",
+          idempotencyKey: `claim.submitted:${claim.id}:${Date.now()}`,
+          payload: { via: "claim_edit" },
+        });
+      } else if (statusChange?.to === "closed") {
+        await enqueueWorkflowEvent(tx, {
+          claimId: claim.id, type: "claim.closed", source: "user",
+          idempotencyKey: `claim.closed:${claim.id}:${Date.now()}`,
+        });
+      }
+      if (settlementChange?.to && ["approved", "partially_approved", "paid", "closed"].includes(String(data.status ?? claim.status))) {
+        await enqueueWorkflowEvent(tx, {
+          claimId: claim.id, type: "settlement.received", source: "user",
+          idempotencyKey: `settlement.received:${claim.id}:${Date.now()}`,
+          payload: { settlementAmount: settlementChange.to, via: "claim_edit" },
+        });
+      }
     });
     // Claim facts changed (type, amount, dates) — re-run readiness checks.
     if (changes.some((c) => ["claimType", "claimAmount", "status", "policyNumber"].includes(c.field))) {

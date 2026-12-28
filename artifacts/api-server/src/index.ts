@@ -9,6 +9,8 @@ import { requireTestModeOrExit } from "./lib/testMode";
 import { attachVoiceStreams } from "./services/voice";
 import { startClaimReminderWorker, stopClaimReminderWorker } from "./services/actions/claimReminderWorker";
 import { startOutboxWorker, stopOutboxWorker } from "./services/notifications/outboxWorker";
+import { startWorkflowEventWorker, stopWorkflowEventWorker } from "./services/workflows/workflowEventWorker";
+import { startSLAWorker, stopSLAWorker } from "./services/workflows/slaWorker";
 import type { Server } from "http";
 
 // ---------------------------------------------------------------------------
@@ -58,11 +60,15 @@ attachVoiceStreams(server);
 // Claim resolution engine workers: reminders enqueue notifications; the outbox delivers them.
 startClaimReminderWorker();
 startOutboxWorker();
+startWorkflowEventWorker();
+startSLAWorker();
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     stopClaimReminderWorker();
     stopOutboxWorker();
+    stopWorkflowEventWorker();
+    stopSLAWorker();
     server.close(() => process.exit(0));
   });
 }

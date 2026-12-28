@@ -28,11 +28,15 @@ export function mapClaimForSubmission(claim: {
 
 export function mapDocumentForSubmission(file: {
   id: string; filename: string; mimeType: string; documentType: string | null;
+  size?: number; sha256?: string; secureReference?: string | null;
 }) {
   return {
     fileId: file.id,
     filename: file.filename,
     mimeType: file.mimeType,
     documentType: file.documentType,
+    size: file.size,
+    sha256: file.sha256,
+    secureReference: file.secureReference ?? null,
   };
 }

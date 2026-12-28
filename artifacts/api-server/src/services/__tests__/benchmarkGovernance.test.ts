@@ -20,10 +20,13 @@ vi.mock("@workspace/db-prisma", () => ({
         return { id: "ds-1", ...data };
       },
       findMany: async () => [],
-      findUnique: async () => ({
-        id: "ds-1",
+      findUnique: async ({ where }: any) => ({
+        id: where?.id ?? "ds-1",
         approvalStatus: "pending_review",
         sourceReliability: "unverified",
+        sourceUrl: "https://irdai.gov.in/x",
+        license: "government-public",
+        methodology: "official tariff schedule",
       }),
       update: async ({ data }: any) => ({ id: "ds-1", ...data }),
       updateMany: async () => ({ count: 1 }),
@@ -143,6 +146,42 @@ describe("benchmark governance", () => {
     expect(body.approvalStatus).toBe("approved");
     expect(body.reviewedBy).toBe(ADMIN);
     expect(body.reviewedAt).toBeTruthy();
+  });
+
+  it("refuses official reliability without an audited source review trail", async () => {
+    const app2 = express();
+    app2.use(express.json());
+    app2.use((req: any, _res: any, next: any) => {
+      req.userId = String(req.headers["x-user"] ?? "");
+      next();
+    });
+    const { default: adminBenchmarksRouter } = await import("../../routes/adminBenchmarks");
+    const { requirePlatformAdmin } = await import("../../lib/platformAdmin");
+    // Point the dataset mock at a record missing sourceUrl/license/methodology.
+    const prismaMod = await import("@workspace/db-prisma");
+    const orig = prismaMod.prisma.costBenchmarkDataset.findUnique;
+    prismaMod.prisma.costBenchmarkDataset.findUnique = (async () => ({
+      id: "ds-bare",
+      approvalStatus: "pending_review",
+      sourceReliability: "unverified",
+      sourceUrl: null,
+      license: null,
+      methodology: null,
+    })) as any;
+    app2.use("/admin/benchmarks", requirePlatformAdmin, adminBenchmarksRouter);
+    const srv = app2.listen(0);
+    try {
+      const port = (srv.address() as { port: number }).port;
+      const res = await fetch(`http://localhost:${port}/admin/benchmarks/ds-bare/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-user": ADMIN },
+        body: JSON.stringify({ sourceReliability: "official" }),
+      });
+      expect(res.status).toBe(400);
+    } finally {
+      prismaMod.prisma.costBenchmarkDataset.findUnique = orig;
+      srv.close();
+    }
   });
 
   it("benchmark retrieval only queries approved, reliable, in-window datasets", async () => {

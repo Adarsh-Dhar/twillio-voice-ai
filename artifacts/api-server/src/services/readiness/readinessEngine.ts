@@ -6,6 +6,7 @@ import { evaluateRequirement } from "./readinessEvaluator";
 import type { ClaimSnapshot, CheckResult } from "./readinessRules";
 import { scoreChecks } from "./readinessScoring";
 import { buildReadinessReport } from "./readinessReports";
+import { enqueueWorkflowEvent } from "../workflows/workflowEventService";
 
 /** Load everything the deterministic checks need, in one pass. */
 export async function loadClaimSnapshot(claimId: string): Promise<ClaimSnapshot | null> {
@@ -22,7 +23,7 @@ export async function loadClaimSnapshot(claimId: string): Promise<ClaimSnapshot 
       },
       files: { select: { id: true, filename: true, documentType: true, processingStatus: true } },
       evidenceRequirements: { select: { id: true, code: true, title: true, status: true, responsiblePartyId: true } },
-      extractedFacts: { select: { factKey: true, normalizedValue: true, value: true } },
+      extractedFacts: { select: { factKey: true, normalizedValue: true, value: true, verificationStatus: true } },
       parties: { select: { id: true, role: true, name: true } },
       disputes: { select: { id: true, status: true } },
     },
@@ -57,6 +58,7 @@ export async function loadClaimSnapshot(claimId: string): Promise<ClaimSnapshot 
     facts: claim.extractedFacts.map((f) => ({
       factKey: f.factKey,
       normalizedValue: f.normalizedValue ?? (typeof f.value === "string" ? f.value : null),
+      verificationStatus: f.verificationStatus,
     })),
     parties: claim.parties,
     disputes: claim.disputes,
@@ -115,31 +117,43 @@ export async function runReadinessAssessment(opts: {
   });
   const assessmentVersion = (last?.assessmentVersion ?? 0) + 1;
 
-  const assessment = await prisma.claimReadinessAssessment.create({
-    data: {
-      claimId: opts.claimId,
-      policyVersionId: opts.policyVersionId ?? null,
-      templateId: template.id,
-      assessmentVersion,
-      readinessStatus: score.readinessStatus,
-      readinessScore: score.score,
-      blockerCount: score.blockerCount,
-      warningCount: score.warningCount,
-      assessmentSnapshot: report as unknown as object,
-      triggerEvent: opts.triggerEvent ?? null,
-      checks: {
-        create: checks.map((c) => ({
-          ruleCode: c.ruleCode,
-          category: c.category,
-          status: c.status,
-          severity: c.severity,
-          description: c.description,
-          sourceReferences: c.sourceReferences ? (c.sourceReferences as object) : undefined,
-          recommendedAction: c.recommendedAction ?? null,
-        })),
+  // Assessment + workflow event commit atomically; the event worker advances
+  // the workflow asynchronously (no fire-and-forget state mutation here).
+  const assessment = await prisma.$transaction(async (tx) => {
+    const created = await tx.claimReadinessAssessment.create({
+      data: {
+        claimId: opts.claimId,
+        policyVersionId: opts.policyVersionId ?? null,
+        templateId: template.id,
+        assessmentVersion,
+        readinessStatus: score.readinessStatus,
+        readinessScore: score.score,
+        blockerCount: score.blockerCount,
+        warningCount: score.warningCount,
+        assessmentSnapshot: report as unknown as object,
+        triggerEvent: opts.triggerEvent ?? null,
+        checks: {
+          create: checks.map((c) => ({
+            ruleCode: c.ruleCode,
+            category: c.category,
+            status: c.status,
+            severity: c.severity,
+            description: c.description,
+            sourceReferences: c.sourceReferences ? (c.sourceReferences as object) : undefined,
+            recommendedAction: c.recommendedAction ?? null,
+          })),
+        },
       },
-    },
-    include: { checks: true },
+      include: { checks: true },
+    });
+    await enqueueWorkflowEvent(tx, {
+      claimId: opts.claimId,
+      type: "readiness.completed",
+      source: "system",
+      idempotencyKey: `readiness.completed:${opts.claimId}:${assessmentVersion}`,
+      payload: { assessmentId: created.id, score: score.score, readinessStatus: score.readinessStatus },
+    });
+    return created;
   });
 
   await recordClaimEvent({
@@ -148,11 +162,6 @@ export async function runReadinessAssessment(opts: {
     summary: `Readiness assessment v${assessmentVersion}: ${score.readinessStatus} (${score.score}/100, ${score.blockerCount} blockers)`,
     data: { source: "readiness_engine", assessmentId: assessment.id, score: score.score, blockers: score.blockerCount },
   }).catch(() => {});
-
-  // Advance the claim workflow (fire-and-forget; never blocks the assessment).
-  void import("../workflows/workflowEngine")
-    .then((m) => m.processWorkflowEvent({ claimId: opts.claimId, type: "readiness.completed", source: "system" }))
-    .catch(() => {});
 
   return {
     assessmentId: assessment.id,

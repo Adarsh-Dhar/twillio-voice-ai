@@ -9,6 +9,7 @@ import { LoginPage } from '@/pages/LoginPage';
 import { SignupPage } from '@/pages/SignupPage';
 import { AuthProvider } from '@/context/AuthContext';
 import { useAuth } from '@/hooks/useAuth';
+import { SharePage } from '@/individual/pages/SharePage';
 
 const IndividualApp = lazy(() => import('@/individual/IndividualApp'));
 
@@ -68,6 +69,7 @@ export default function App() {
                 <Route path="/login"    component={LoginPage} />
                 <Route path="/signup"   component={SignupPage} />
                 <Route path="/"         component={RootRedirect} />
+                <Route path="/share/:token" component={SharePage} />
                 <Route component={SignedInApp} />
               </Switch>
             </WouterRouter>

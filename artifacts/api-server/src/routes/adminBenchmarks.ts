@@ -2,6 +2,7 @@ import { Router, type IRouter } from "express";
 import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
 import { importBenchmarkDataset } from "../services/valuation/benchmarkRetriever";
+import { recordAdminAudit } from "../lib/adminAudit";
 
 // Mounted at /admin/benchmarks — requirePlatformAdmin applied by parent router.
 const router: IRouter = Router();
@@ -80,6 +81,11 @@ router.post("/", asyncHandler(async (req, res) => {
     expiryDate,
     observations: cleaned,
   });
+  await recordAdminAudit({
+    actorId: req.userId ?? "unknown", action: "benchmark.import",
+    targetType: "CostBenchmarkDataset", targetId: dataset.id,
+    detail: { source, observations: cleaned.length },
+  }).catch(() => {});
   res.status(201).json(dataset);
 }, "Failed to import benchmark dataset"));
 
@@ -93,6 +99,14 @@ router.post("/:id/approve", asyncHandler(async (req, res) => {
     ? String(req.body.sourceReliability)
     : dataset.sourceReliability === "unverified" ? "licensed" : dataset.sourceReliability;
 
+  // "official" reliability requires an audited source review: the dataset must
+  // carry a source URL, licence and methodology, and this approval is itself
+  // recorded in the admin audit trail below.
+  if (reliability === "official" && (!dataset.sourceUrl || !dataset.license || !dataset.methodology)) {
+    res.status(400).json({ error: "Official reliability requires sourceUrl, license and methodology on the dataset" });
+    return;
+  }
+
   const updated = await prisma.costBenchmarkDataset.update({
     where: { id: dataset.id },
     data: {
@@ -103,6 +117,11 @@ router.post("/:id/approve", asyncHandler(async (req, res) => {
       rejectionReason: null,
     },
   });
+  await recordAdminAudit({
+    actorId: req.userId ?? "unknown", action: "benchmark.approve",
+    targetType: "CostBenchmarkDataset", targetId: dataset.id,
+    detail: { sourceReliability: reliability },
+  }).catch(() => {});
   res.json(updated);
 }, "Failed to approve benchmark dataset"));
 
@@ -118,6 +137,11 @@ router.post("/:id/reject", asyncHandler(async (req, res) => {
     },
   });
   if (updated.count === 0) { res.status(404).json({ error: "Dataset not found or already retired" }); return; }
+  await recordAdminAudit({
+    actorId: req.userId ?? "unknown", action: "benchmark.reject",
+    targetType: "CostBenchmarkDataset", targetId: String(req.params.id),
+    detail: { reason },
+  }).catch(() => {});
   res.json({ status: "rejected" });
 }, "Failed to reject benchmark dataset"));
 
@@ -127,6 +151,10 @@ router.post("/:id/retire", asyncHandler(async (req, res) => {
     data: { approvalStatus: "retired", reviewedBy: req.userId ?? null, reviewedAt: new Date() },
   });
   if (updated.count === 0) { res.status(404).json({ error: "Dataset not found or already retired" }); return; }
+  await recordAdminAudit({
+    actorId: req.userId ?? "unknown", action: "benchmark.retire",
+    targetType: "CostBenchmarkDataset", targetId: String(req.params.id),
+  }).catch(() => {});
   res.json({ status: "retired" });
 }, "Failed to retire benchmark dataset"));
 

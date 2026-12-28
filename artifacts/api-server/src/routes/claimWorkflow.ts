@@ -1,13 +1,17 @@
 import { Router, type IRouter } from "express";
 import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
-import { ensureWorkflowInstance, processWorkflowEvent } from "../services/workflows/workflowEngine";
+import { ensureWorkflowInstance } from "../services/workflows/workflowEngine";
 import { getWorkflowStatus, getWorkflowHistory } from "../services/workflows/workflowHistory";
 import { findEscalations, prepareEscalations } from "../services/workflows/escalationEngine";
 import { canTransition } from "../services/workflows/workflowTransitions";
 import { recordClaimEvent } from "../services/events/claimEvents";
+import { pauseSLA, resumeSLA } from "../services/workflows/slaManager";
+import { enqueueWorkflowEvent } from "../services/workflows/workflowEventService";
 
 // Mounted at /claims/:claimId/workflow — res.locals.claim set by parent.
+// Workflow events are NEVER accepted from request bodies: they are produced
+// internally and processed through the durable WorkflowEventOutbox.
 const router: IRouter = Router({ mergeParams: true });
 
 router.get("/", asyncHandler(async (_req, res) => {
@@ -24,21 +28,6 @@ router.post("/ensure", asyncHandler(async (_req, res) => {
   res.json(instance);
 }, "Failed to initialize workflow"));
 
-/** Process a workflow event (normally fired internally by other services). */
-router.post("/events", asyncHandler(async (req, res) => {
-  const type = typeof req.body?.type === "string" ? req.body.type : null;
-  if (!type) { res.status(400).json({ error: "type is required" }); return; }
-  const instance = await processWorkflowEvent({
-    claimId: res.locals.claim.id,
-    type,
-    source: ["user", "verified", "system", "integration"].includes(String(req.body?.source))
-      ? String(req.body.source) as "user" | "verified" | "system" | "integration"
-      : "user",
-    data: req.body?.data ?? undefined,
-  });
-  res.json(instance);
-}, "Failed to process workflow event"));
-
 /** Manual claim status transition — validated by the state machine. */
 router.post("/transition", asyncHandler(async (req, res) => {
   const to = String(req.body?.status ?? "");
@@ -46,12 +35,33 @@ router.post("/transition", asyncHandler(async (req, res) => {
   if (!claim) { res.status(404).json({ error: "Claim not found" }); return; }
   const result = canTransition(claim.status, to, "user");
   if (!result.allowed) { res.status(409).json({ error: result.reason }); return; }
-  await prisma.claim.update({ where: { id: res.locals.claim.id }, data: { status: to } });
-  await recordClaimEvent({
-    claimId: res.locals.claim.id, type: "status_change",
-    summary: `Status: ${claim.status} → ${to}`,
-    data: { source: "user", transition: req.body?.reason ?? null },
-  }).catch(() => {});
+
+  await prisma.$transaction(async (tx) => {
+    await tx.claim.update({ where: { id: res.locals.claim.id }, data: { status: to } });
+    await recordClaimEvent({
+      claimId: res.locals.claim.id, type: "status_change",
+      summary: `Status: ${claim.status} → ${to}`,
+      data: { source: "user", transition: req.body?.reason ?? null },
+    }, tx).catch(() => {});
+    // Mirror consequential manual transitions into the durable event pipeline
+    // so workflow steps and SLAs advance consistently.
+    if (to === "submitted") {
+      await enqueueWorkflowEvent(tx, {
+        claimId: res.locals.claim.id,
+        type: "claim.submitted",
+        source: "user",
+        idempotencyKey: `claim.submitted:${res.locals.claim.id}:${Date.now()}`,
+        payload: { via: "manual_transition" },
+      });
+    } else if (to === "closed") {
+      await enqueueWorkflowEvent(tx, {
+        claimId: res.locals.claim.id,
+        type: "claim.closed",
+        source: "user",
+        idempotencyKey: `claim.closed:${res.locals.claim.id}:${Date.now()}`,
+      });
+    }
+  });
   res.json({ from: claim.status, to, status: "transitioned" });
 }, "Failed to transition status"));
 
@@ -65,16 +75,16 @@ router.post("/escalations/prepare", asyncHandler(async (req, res) => {
   res.json(await prepareEscalations(res.locals.claim.id, req.userId!));
 }, "Failed to prepare escalations"));
 
-/** SLA clock controls. */
+/** SLA clock controls — always scoped to the current claim. */
 router.post("/slas/:slaId/pause", asyncHandler(async (req, res) => {
-  const { pauseSLA } = await import("../services/workflows/slaManager");
-  await pauseSLA(String(req.params.slaId));
+  const result = await pauseSLA(res.locals.claim.id, String(req.params.slaId));
+  if (result.count === 0) { res.status(404).json({ error: "SLA clock not found or not running" }); return; }
   res.json({ status: "paused" });
 }, "Failed to pause SLA"));
 
 router.post("/slas/:slaId/resume", asyncHandler(async (req, res) => {
-  const { resumeSLA } = await import("../services/workflows/slaManager");
-  await resumeSLA(String(req.params.slaId));
+  const clock = await resumeSLA(res.locals.claim.id, String(req.params.slaId));
+  if (!clock) { res.status(404).json({ error: "SLA clock not found or not paused" }); return; }
   res.json({ status: "resumed" });
 }, "Failed to resume SLA"));
 

@@ -28,7 +28,8 @@ function ev(
   };
 }
 
-const EVIDENCE_DONE = new Set(["verified", "uploaded", "not_applicable"]);
+// Uploaded is NOT done — it still needs human/automated verification.
+const EVIDENCE_NEEDS_REVIEW = new Set(["uploaded"]);
 const EVIDENCE_OUTSTANDING = new Set(["missing", "requested", "rejected"]);
 
 export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): CheckResult {
@@ -87,29 +88,44 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
 
     case "evidence_requirements_met": {
       const outstanding = evidence.filter((e) => EVIDENCE_OUTSTANDING.has(e.status));
+      const unverified = evidence.filter((e) => EVIDENCE_NEEDS_REVIEW.has(e.status));
       const rejected = evidence.filter((e) => e.status === "rejected");
-      if (outstanding.length === 0) {
+      if (outstanding.length === 0 && unverified.length === 0) {
         return ev(req, "passed", evidence.length ? "All evidence requirements are satisfied." : "No evidence requirements defined yet.");
       }
-      const status = rejected.length > 0 ? "failed" : "warning";
+      if (outstanding.length === 0) {
+        return ev(req, "needs_review",
+          `${unverified.length} evidence requirement(s) uploaded but not yet verified.`,
+          { sourceReferences: unverified.slice(0, 10).map((e) => ({ evidenceId: e.id, code: e.code, status: e.status })) });
+      }
+      const status = rejected.length > 0 ? "failed" : unverified.length > 0 ? "needs_review" : "warning";
       return ev(req, status,
-        `${outstanding.length} evidence requirement(s) outstanding (${rejected.length} rejected).`,
-        { sourceReferences: outstanding.slice(0, 10).map((e) => ({ evidenceId: e.id, code: e.code, status: e.status })) });
+        `${outstanding.length} evidence requirement(s) outstanding, ${unverified.length} awaiting verification (${rejected.length} rejected).`,
+        { sourceReferences: [...outstanding, ...unverified].slice(0, 10).map((e) => ({ evidenceId: e.id, code: e.code, status: e.status })) });
     }
 
     case "hospital_bill_present": {
-      const hasBill = files.some((f) => /bill|invoice|receipt|statement/i.test(`${f.filename} ${f.documentType ?? ""}`))
-        || [...fileTypes(snap)].some((t) => /bill|invoice/.test(t));
-      return ev(req, hasBill ? "passed" : "needs_review",
-        hasBill ? "A bill-like document is on file." : "No hospital bill detected among uploaded documents.",
-        hasBill ? {} : { sourceReferences: files.slice(0, 10).map((f) => ({ fileId: f.id, filename: f.filename })) });
+      // Classified document types and verified facts count; a filename alone does not.
+      const typeMatch = [...fileTypes(snap)].some((t) => /bill|invoice/.test(t));
+      const verifiedFact = facts.some((f) => /bill|invoice|itemized|total/i.test(f.factKey) && f.verificationStatus === "verified");
+      const nameOnly = files.some((f) => /bill|invoice|receipt|statement/i.test(f.filename));
+      if (typeMatch || verifiedFact) {
+        return ev(req, "passed", "A classified hospital bill is on file.");
+      }
+      return ev(req, nameOnly ? "needs_review" : "needs_review",
+        nameOnly ? "A bill-like filename exists but the document is not yet classified or verified." : "No hospital bill detected among uploaded documents.",
+        { sourceReferences: files.slice(0, 10).map((f) => ({ fileId: f.id, filename: f.filename, documentType: f.documentType })) });
     }
 
     case "discharge_summary_present": {
-      const hasSummary = files.some((f) => /discharge|summary/i.test(`${f.filename} ${f.documentType ?? ""}`))
-        || [...fileTypes(snap)].some((t) => /discharge|summary|medical_record/.test(t));
-      return ev(req, hasSummary ? "passed" : "needs_review",
-        hasSummary ? "Discharge summary / medical record on file." : "No discharge summary detected.");
+      const typeMatch = [...fileTypes(snap)].some((t) => /discharge|summary|medical_record/.test(t));
+      const verifiedFact = facts.some((f) => /discharge|summary|diagnosis|admission/i.test(f.factKey) && f.verificationStatus === "verified");
+      const nameOnly = files.some((f) => /discharge|summary/i.test(f.filename));
+      if (typeMatch || verifiedFact) {
+        return ev(req, "passed", "Discharge summary / medical record on file.");
+      }
+      return ev(req, "needs_review",
+        nameOnly ? "A discharge-summary-like filename exists but the document is not yet classified or verified." : "No discharge summary detected.");
     }
 
     case "facts_extracted":
@@ -117,21 +133,35 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
         `${facts.length} fact(s) extracted from documents.`);
 
     case "amounts_consistent": {
-      const amounts = facts
-        .filter((f) => /amount|total|claimed|bill|sum/i.test(f.factKey))
+      // Only verified facts may drive the authoritative consistency check.
+      const verifiedAmounts = facts
+        .filter((f) => /amount|total|claimed|bill|sum/i.test(f.factKey) && f.verificationStatus === "verified")
         .map((f) => Number(String(f.normalizedValue).replace(/[,%\s]/g, "")))
         .filter((n) => Number.isFinite(n));
+      if (verifiedAmounts.length === 0) {
+        return ev(req, "needs_review",
+          "No verified amount facts — consistency cannot be authoritatively checked. AI-extracted amounts are candidates only.");
+      }
       if (claim.claimAmount) {
         const claimed = Number(claim.claimAmount.replace(/[,%\s]/g, ""));
-        if (Number.isFinite(claimed) && amounts.length > 0) {
-          const max = Math.max(...amounts);
-          const diverge = Math.abs(max - claimed) / Math.max(claimed, 1) > 0.2;
-          return ev(req, diverge ? "warning" : "passed",
-            diverge ? `Document totals (${max}) diverge >20% from recorded claim amount (${claimed}).` : "Claim amount is consistent with extracted totals.",
-            diverge ? { sourceReferences: [{ claimAmount: claim.claimAmount, extractedMax: max }] } : {});
+        if (Number.isFinite(claimed)) {
+          // Reconcile against verified totals: consistent when the claimed
+          // amount matches at least one verified total within tolerance.
+          const TOLERANCE = 0.02;
+          const matched = verifiedAmounts.some((v) => Math.abs(v - claimed) / Math.max(claimed, 1) <= TOLERANCE);
+          const divergent = verifiedAmounts.filter((v) => Math.abs(v - claimed) / Math.max(claimed, 1) > 0.2);
+          if (matched) {
+            return ev(req, "passed", "Claim amount reconciles with a verified document total.",
+              { sourceReferences: [{ claimAmount: claim.claimAmount, verifiedTotals: verifiedAmounts }] });
+          }
+          return ev(req, divergent.length === verifiedAmounts.length ? "warning" : "needs_review",
+            divergent.length === verifiedAmounts.length
+              ? `Claimed amount (${claimed}) diverges >20% from all ${verifiedAmounts.length} verified total(s).`
+              : `Claimed amount (${claimed}) does not exactly match verified totals ${JSON.stringify(verifiedAmounts)} — manual reconciliation advised.`,
+            { sourceReferences: [{ claimAmount: claim.claimAmount, verifiedTotals: verifiedAmounts, currency: policy?.currency ?? null }] });
         }
       }
-      return ev(req, "needs_review", "Insufficient amount data to check consistency.");
+      return ev(req, "needs_review", "Claim amount missing or unparseable — cannot reconcile against verified totals.");
     }
 
     case "deadlines_identified": {
@@ -141,9 +171,47 @@ export function evaluateRequirement(req: RequirementDef, snap: ClaimSnapshot): C
         deadlineFact || hasDeadlineEvidence ? "Deadline information is on record." : "No submission deadline identified yet.");
     }
 
-    case "payment_proof_expected":
-      return ev(req, "not_applicable",
-        "Informational: reimbursement claims need payment proof at submission.");
+    case "payment_proof_expected": {
+      // Cashless settles directly with the provider — proof of payment to the
+      // hospital is genuinely not applicable there.
+      if (claim.claimType === "cashless") {
+        return ev(req, "not_applicable",
+          "Cashless claim — the insurer settles the provider directly; patient payment proof is not required.");
+      }
+      if (claim.claimType !== "reimbursement") {
+        return ev(req, "needs_review",
+          "Claim type is not set — cannot determine whether payment proof applies.");
+      }
+      // Reimbursement: inspect the applicable payment-proof requirement and
+      // any linked/verified evidence.
+      const proofReq = evidence.find((e) => /payment|receipt|proof/i.test(`${e.code} ${e.title}`));
+      if (proofReq) {
+        if (proofReq.status === "verified" || proofReq.status === "not_applicable") {
+          return ev(req, "passed", `Payment proof requirement satisfied (${proofReq.status}).`,
+            { sourceReferences: [{ evidenceId: proofReq.id, status: proofReq.status }] });
+        }
+        if (proofReq.status === "uploaded") {
+          return ev(req, "needs_review", "Payment proof document uploaded but not yet verified.",
+            { sourceReferences: [{ evidenceId: proofReq.id, status: proofReq.status }] });
+        }
+        return ev(req, "warning", `Payment proof requirement is ${proofReq.status}.`,
+          { sourceReferences: [{ evidenceId: proofReq.id, status: proofReq.status }] });
+      }
+      // No dedicated requirement — look for classified payment-proof documents
+      // and verified facts. A filename alone is not sufficient.
+      const proofDoc = files.find((f) => /receipt|payment|proof/i.test(f.documentType ?? ""));
+      if (proofDoc) {
+        return ev(req, "needs_review", "A payment-proof document is on file but not yet verified against a requirement.",
+          { sourceReferences: [{ fileId: proofDoc.id, documentType: proofDoc.documentType }] });
+      }
+      const proofFact = facts.find((f) => /payment|receipt|paid/i.test(f.factKey) && f.verificationStatus === "verified");
+      if (proofFact) {
+        return ev(req, "passed", "Verified payment fact on record.",
+          { sourceReferences: [{ factKey: proofFact.factKey }] });
+      }
+      return ev(req, "needs_review",
+        "Reimbursement claim — proof of payment to the hospital is still outstanding.");
+    }
 
     case "preauth_status":
       return ev(req, "needs_review",

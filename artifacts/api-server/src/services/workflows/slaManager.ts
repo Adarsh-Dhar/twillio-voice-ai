@@ -1,21 +1,30 @@
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 
 /**
  * SLA clocks. Configurable per workflow step; the engine starts a clock when
  * a step activates and completes it when the step completes. Breaches and
  * upcoming deadlines feed the escalation engine.
+ *
+ * All functions accept an optional transaction client so callers can keep
+ * SLA mutations atomic with the workflow changes that caused them.
  */
 
-export async function startSLA(opts: {
-  claimId: string;
-  workflowStepId?: string | null;
-  workflowInstanceStepId?: string | null;
-  label?: string | null;
-  slaHours: number;
-}) {
+type DbClient = Prisma.TransactionClient | typeof prisma;
+
+export async function startSLA(
+  client: DbClient,
+  opts: {
+    claimId: string;
+    workflowStepId?: string | null;
+    workflowInstanceStepId?: string | null;
+    label?: string | null;
+    slaHours: number;
+  },
+) {
+  const db = client as typeof prisma;
   const startAt = new Date();
   const dueAt = new Date(startAt.getTime() + opts.slaHours * 3600_000);
-  return prisma.sLAClock.create({
+  return db.sLAClock.create({
     data: {
       claimId: opts.claimId,
       workflowStepId: opts.workflowStepId ?? null,
@@ -28,18 +37,22 @@ export async function startSLA(opts: {
   });
 }
 
-export async function pauseSLA(slaId: string) {
-  return prisma.sLAClock.updateMany({
-    where: { id: slaId, status: "running" },
+/** Pause an SLA — scoped to the claim so one claim cannot pause another's clock. */
+export async function pauseSLA(claimId: string, slaId: string, client?: DbClient) {
+  const db = (client ?? prisma) as typeof prisma;
+  return db.sLAClock.updateMany({
+    where: { id: slaId, claimId, status: "running" },
     data: { status: "paused", pausedAt: new Date() },
   });
 }
 
-export async function resumeSLA(slaId: string) {
-  const clock = await prisma.sLAClock.findUnique({ where: { id: slaId } });
+/** Resume an SLA — scoped to the claim. */
+export async function resumeSLA(claimId: string, slaId: string, client?: DbClient) {
+  const db = (client ?? prisma) as typeof prisma;
+  const clock = await db.sLAClock.findFirst({ where: { id: slaId, claimId } });
   if (!clock || clock.status !== "paused" || !clock.pausedAt) return null;
   const pausedMs = Date.now() - clock.pausedAt.getTime();
-  return prisma.sLAClock.update({
+  return db.sLAClock.update({
     where: { id: slaId },
     data: {
       status: "running",
@@ -49,21 +62,23 @@ export async function resumeSLA(slaId: string) {
   });
 }
 
-export async function completeSLA(slaId: string, met: boolean) {
-  return prisma.sLAClock.updateMany({
+export async function completeSLA(slaId: string, met: boolean, client?: DbClient) {
+  const db = (client ?? prisma) as typeof prisma;
+  return db.sLAClock.updateMany({
     where: { id: slaId, status: { in: ["running", "paused"] } },
     data: { status: met ? "met" : "breached", completedAt: new Date() },
   });
 }
 
-export async function completeSLAsForStep(workflowInstanceStepId: string) {
-  const clocks = await prisma.sLAClock.findMany({
+export async function completeSLAsForStep(workflowInstanceStepId: string, client?: DbClient) {
+  const db = (client ?? prisma) as typeof prisma;
+  const clocks = await db.sLAClock.findMany({
     where: { workflowInstanceStepId, status: { in: ["running", "paused"] } },
   });
   const now = new Date();
   for (const c of clocks) {
     const breached = c.dueAt < now;
-    await prisma.sLAClock.update({
+    await db.sLAClock.update({
       where: { id: c.id },
       data: { status: breached ? "breached" : "met", completedAt: now },
     });

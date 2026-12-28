@@ -527,6 +527,7 @@ model Claim {
   externalClaimRefs ExternalClaimReference[]
   integrationEvents IntegrationEvent[]
   slaClocks        SLAClock[]
+  workflowEventOutbox WorkflowEventOutbox[]
 
   @@index([contactId])
   @@index([ownerId])
@@ -1480,4 +1481,47 @@ model SLAClock {
 
   @@index([claimId, status])
   @@index([status, dueAt])
+}
+
+// ── Durable workflow event pipeline ─────────────────────────────────────────
+// Events are enqueued in the same transaction as the business change that
+// produced them, then processed asynchronously by the workflow event worker.
+
+model WorkflowEventOutbox {
+  id             String   @id @default(cuid())
+  claimId        String
+
+  eventType      String
+  source         String
+  idempotencyKey String   @unique
+  payload        Json?
+
+  status         String   @default("pending") // pending | processing | processed | failed | dead
+  attempts       Int      @default(0)
+  availableAt    DateTime @default(now())
+  claimedAt      DateTime?
+  processedAt    DateTime?
+  lastError      String?
+
+  createdAt      DateTime @default(now())
+
+  claim Claim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+
+  @@index([status, availableAt])
+  @@index([claimId, createdAt])
+}
+
+// ── Platform administration audit trail ─────────────────────────────────────
+
+model AdminAuditEvent {
+  id          String   @id @default(cuid())
+  actorId     String
+  action      String
+  targetType  String?
+  targetId    String?
+  detail      Json?
+  createdAt   DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([targetType, targetId])
 }

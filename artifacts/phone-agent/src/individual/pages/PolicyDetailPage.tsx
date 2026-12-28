@@ -3,6 +3,10 @@ import { Link, useParams } from 'wouter';
 import { LoaderCircle } from 'lucide-react';
 import { API_BASE_URL, apiFetch } from '@/lib/api/shared';
 import { AppLayout } from '@/individual/components/layout';
+import { PolicyVersionHistory } from '@/individual/components/policies/PolicyVersionHistory';
+import { PolicyVersionComparison } from '@/individual/components/policies/PolicyVersionComparison';
+import { PolicyRuleView } from '@/individual/components/policies/PolicyRuleView';
+import { PolicyCoverageSummary } from '@/individual/components/policies/PolicyCoverageSummary';
 import { useSharedState } from '@/hooks/useSharedState';
 import { useToast } from '@/hooks/use-toast';
 
@@ -15,6 +19,8 @@ export function PolicyDetailPage() {
   const [policy, setPolicy] = useState<any>(null);
   const [clauses, setClauses] = useState<any[]>([]);
   const [coverage, setCoverage] = useState<any>(null);
+  const [versions, setVersions] = useState<any[]>([]);
+  const [ruleVersionId, setRuleVersionId] = useState('');
   const [busy, setBusy] = useState(false);
 
   const base = `${API_BASE_URL}/policies/${policyId}`;
@@ -22,6 +28,10 @@ export function PolicyDetailPage() {
     apiFetch(base).then((r) => (r.ok ? r.json() : null)).then(setPolicy).catch(() => {});
     apiFetch(`${base}/clauses`).then((r) => (r.ok ? r.json() : [])).then(setClauses).catch(() => {});
     apiFetch(`${base}/coverage`).then((r) => (r.ok ? r.json() : null)).then(setCoverage).catch(() => {});
+    apiFetch(`${base}/versions`).then((r) => (r.ok ? r.json() : [])).then((v) => {
+      setVersions(v);
+      setRuleVersionId((cur) => cur || v[0]?.id || '');
+    }).catch(() => {});
   };
   useEffect(() => { void load(); }, [policyId]);
 
@@ -85,6 +95,27 @@ export function PolicyDetailPage() {
           ))}
           {clauses.length === 0 && <li className="text-sm text-muted-foreground">No clauses indexed yet. Upload a policy document.</li>}
         </ul>
+
+        <div className="mt-6 rounded-[22px] border border-card-border bg-card p-4">
+          <PolicyVersionHistory policyId={policyId!} versions={versions} onChanged={load} />
+          <div className="mt-4 border-t border-card-border pt-3">
+            <PolicyVersionComparison policyId={policyId!} versions={versions} />
+          </div>
+          {versions.length > 0 && (
+            <div className="mt-4 border-t border-card-border pt-3">
+              <div className="mb-2 flex items-center gap-2">
+                <h3 className="text-sm font-semibold">Coverage rules</h3>
+                <select className="rounded-lg border border-card-border bg-background px-2 py-0.5 text-xs" value={ruleVersionId} onChange={(e) => setRuleVersionId(e.target.value)}>
+                  {versions.map((v: any) => <option key={v.id} value={v.id}>v{v.versionNumber}</option>)}
+                </select>
+              </div>
+              <PolicyRuleView policyId={policyId!} versionId={ruleVersionId} />
+            </div>
+          )}
+          <div className="mt-4 border-t border-card-border pt-3">
+            <PolicyCoverageSummary policyId={policyId!} claimId={policy.claims?.[0]?.id} versions={versions} />
+          </div>
+        </div>
 
         {(policy.claims ?? []).length > 0 && (
           <>
