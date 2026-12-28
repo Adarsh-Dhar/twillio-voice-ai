@@ -1,6 +1,7 @@
 import { prisma } from "@workspace/db-prisma";
 import { mapDocumentForSubmission } from "../normalization/documentMapper";
 import { recordIntegrationEvent } from "./claimSync";
+import { getIntegrationForClaim } from "./integrationForClaim";
 import { logger } from "../../../lib/logger";
 
 /**
@@ -19,13 +20,14 @@ export async function syncDocument(opts: {
   });
   if (!file) return { ok: false, reason: "document not found on claim" };
 
-  const integration = await prisma.insurerIntegration.findUnique({ where: { id: opts.integrationId } });
-  if (!integration) return { ok: false, reason: "integration not found" };
+  const resolved = await getIntegrationForClaim(opts.claimId, opts.integrationId);
+  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+  const { integration } = resolved;
 
   const { createAdapter } = await import("../integrationRegistry");
   const adapter = createAdapter(integration.adapterKey, integration.insurerContactId ?? integration.id, {
     configuration: (integration.configuration as Record<string, unknown> | null) ?? null,
-    credentialReference: null,
+    credentialReference: integration.credentials[0]?.credentialReference ?? null,
   });
   if (!adapter?.uploadDocument || !adapter.capabilities.documentUpload) {
     return { ok: false, reason: "document upload not supported by this integration" };

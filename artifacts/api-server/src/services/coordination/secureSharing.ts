@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "crypto";
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 
 /**
  * Secure external sharing. Raw tokens are high-entropy random strings shown
@@ -47,18 +47,37 @@ export async function createExternalShare(input: CreateShareInput) {
   return { share, token, url: `/share/${token}` };
 }
 
-/** Resolve a raw token to a live share, or null. Marks usage on first resolve for single-use flows. */
+/** Resolve a raw token to a live share, or null. */
 export async function resolveShareToken(token: string) {
   if (!token || token.length > 200) return null;
   const share = await prisma.externalShare.findUnique({ where: { tokenHash: hashToken(token) } });
   if (!share) return null;
   if (share.revokedAt) return null;
   if (share.expiresAt && share.expiresAt < new Date()) return null;
+  // Single-use upload shares are exhausted once claimed.
+  if (share.permissions.includes("upload") && share.useCount >= share.maxUses) return null;
   return share;
 }
 
-export async function markShareUsed(shareId: string) {
-  return prisma.externalShare.update({ where: { id: shareId }, data: { usedAt: new Date() } });
+/**
+ * Atomically claim one use of a share inside a transaction. Returns true only
+ * for the caller that wins the race — concurrent uploads cannot both pass.
+ * Must be called inside prisma.$transaction; rolls back with the transaction
+ * if upload validation or fulfilment fails.
+ */
+export async function claimShareUse(
+  tx: Prisma.TransactionClient,
+  shareId: string,
+): Promise<boolean> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    UPDATE "ExternalShare"
+    SET "useCount" = "useCount" + 1, "claimedAt" = now()
+    WHERE id = ${shareId}
+      AND "revokedAt" IS NULL
+      AND "useCount" < "maxUses"
+    RETURNING id
+  `;
+  return rows.length > 0;
 }
 
 export async function revokeShare(shareId: string, claimId: string) {
@@ -74,7 +93,8 @@ export async function listShares(claimId: string) {
     orderBy: { createdAt: "desc" },
     select: {
       id: true, resourceType: true, resourceId: true, permissions: true,
-      purpose: true, expiresAt: true, revokedAt: true, usedAt: true, createdAt: true,
+      purpose: true, expiresAt: true, revokedAt: true, usedAt: true,
+      maxUses: true, useCount: true, claimedAt: true, createdAt: true,
       party: { select: { id: true, role: true, name: true } },
     },
   });

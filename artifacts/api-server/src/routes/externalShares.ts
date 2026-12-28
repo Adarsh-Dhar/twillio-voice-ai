@@ -3,11 +3,12 @@ import multer from "multer";
 import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
 import { checkUpload, MAX_FILE_BYTES } from "../services/contactFiles";
-import { resolveShareToken, markShareUsed } from "../services/coordination/secureSharing";
+import { resolveShareToken, claimShareUse } from "../services/coordination/secureSharing";
 import { fulfillDocumentRequest } from "../services/coordination/documentRequests";
 import { scheduleReadinessReassessment } from "../services/readiness/readinessEngine";
 import { recordClaimEvent } from "../services/events/claimEvents";
 import { logger } from "../lib/logger";
+import { generalRateLimit, writeRateLimit } from "../lib/rateLimit";
 
 /**
  * PUBLIC router — mounted BEFORE auth. Access is gated entirely by the
@@ -15,10 +16,14 @@ import { logger } from "../lib/logger";
  * one permission; it is never a path into the claim workspace.
  */
 const router: IRouter = Router();
+router.use(generalRateLimit);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_FILE_BYTES, files: 1 } });
 
 const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const ALLOWED_MIME = ["application/pdf", "image/jpeg", "image/png", "text/plain", "text/csv", DOCX];
+
+class ShareConsumedError extends Error {}
+class RequestClosedError extends Error {}
 
 async function loadShare(token: string) {
   const share = await resolveShareToken(token);
@@ -53,7 +58,7 @@ router.get("/:token", asyncHandler(async (req, res) => {
 }, "Failed to load share"));
 
 /** Upload a document against a document_request share. */
-router.post("/:token/upload", upload.single("file"), asyncHandler(async (req, res) => {
+router.post("/:token/upload", writeRateLimit, upload.single("file"), asyncHandler(async (req, res) => {
   const share = await loadShare(String(req.params.token));
   if (!share) { res.status(404).json({ error: "This link is invalid or has expired" }); return; }
   if (!share.permissions.includes("upload")) {
@@ -82,28 +87,57 @@ router.post("/:token/upload", upload.single("file"), asyncHandler(async (req, re
   });
   if (!claim) { res.status(404).json({ error: "Claim not found" }); return; }
 
-  // The file is stored on the claim under the policyholder's account —
-  // the external party never gets an account or workspace access.
-  const file = await prisma.contactFile.create({
-    data: {
-      ownerId: claim.ownerId,
-      contactId: claim.contactId,
-      claimId: claim.id,
-      filename: check.filename,
-      mimeType: check.mimeType,
-      size: req.file!.size,
-      data: new Uint8Array(req.file!.buffer),
-      processingStatus: "uploaded",
-    },
-  });
+  // Atomic single-use claim + file storage + request fulfilment in ONE
+  // transaction: concurrent uploads cannot both succeed, and any failure
+  // rolls back leaving the share usable.
+  let uploadedFileId: string | null = null;
+  try {
+    await prisma.$transaction(async (tx) => {
+      const claimed = await claimShareUse(tx, share.id);
+      if (!claimed) throw new ShareConsumedError();
 
-  await fulfillDocumentRequest({ requestId: request.id, claimId: claim.id, fileId: file.id });
-  await markShareUsed(share.id);
+      // Re-verify the request is still open inside the transaction.
+      const openRequest = await tx.documentRequest.findFirst({
+        where: { id: share.resourceId, claimId: share.claimId },
+      });
+      if (!openRequest || ["fulfilled", "cancelled", "expired"].includes(openRequest.status)) {
+        throw new RequestClosedError();
+      }
+
+      // The file is stored on the claim under the policyholder's account —
+      // the external party never gets an account or workspace access.
+      const file = await tx.contactFile.create({
+        data: {
+          ownerId: claim.ownerId,
+          contactId: claim.contactId,
+          claimId: claim.id,
+          filename: check.filename,
+          mimeType: check.mimeType,
+          size: req.file!.size,
+          data: new Uint8Array(req.file!.buffer),
+          processingStatus: "uploaded",
+        },
+      });
+
+      await fulfillDocumentRequest(
+        { requestId: openRequest.id, claimId: claim.id, fileId: file.id },
+        tx,
+      );
+      uploadedFileId = file.id;
+    });
+  } catch (err) {
+    if (err instanceof ShareConsumedError || err instanceof RequestClosedError) {
+      res.status(410).json({ error: "This link has already been used or the request is closed" });
+      return;
+    }
+    throw err;
+  }
+
   await recordClaimEvent({
     claimId: claim.id,
     type: "document_uploaded",
     summary: `External party uploaded document via secure link: ${request.title}`,
-    data: { source: "external_share", shareId: share.id, fileId: file.id, documentRequestId: request.id },
+    data: { source: "external_share", shareId: share.id, fileId: uploadedFileId, documentRequestId: request.id },
   }).catch(() => {});
   scheduleReadinessReassessment(claim.id, "document.uploaded");
 

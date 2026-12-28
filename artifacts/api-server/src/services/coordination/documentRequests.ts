@@ -1,4 +1,4 @@
-import { prisma } from "@workspace/db-prisma";
+import { prisma, Prisma } from "@workspace/db-prisma";
 import { recordClaimEvent } from "../events/claimEvents";
 import { createExternalShare } from "./secureSharing";
 
@@ -77,32 +77,41 @@ export async function shareDocumentRequest(opts: {
 }
 
 /** Fulfil a request with an uploaded file (called by the public share endpoint). */
-export async function fulfillDocumentRequest(opts: {
-  requestId: string;
-  claimId: string;
-  fileId: string;
-}) {
-  const request = await prisma.documentRequest.findFirst({
+export async function fulfillDocumentRequest(
+  opts: {
+    requestId: string;
+    claimId: string;
+    fileId: string;
+  },
+  tx?: Prisma.TransactionClient,
+) {
+  const db = tx ?? prisma;
+  const request = await db.documentRequest.findFirst({
     where: { id: opts.requestId, claimId: opts.claimId },
   });
   if (!request) return null;
-  const updated = await prisma.documentRequest.update({
+  const updated = await db.documentRequest.update({
     where: { id: request.id },
     data: { status: "fulfilled", sourceFileId: opts.fileId, fulfilledAt: new Date() },
   });
   // If linked to an evidence requirement code, mark matching requirement uploaded.
   if (request.requirementId) {
-    await prisma.claimEvidenceRequirement.updateMany({
+    await db.claimEvidenceRequirement.updateMany({
       where: { claimId: opts.claimId, code: request.requirementId, status: { in: ["missing", "requested"] } },
       data: { sourceFileId: opts.fileId, status: "uploaded" },
     }).catch(() => {});
   }
-  await recordClaimEvent({
-    claimId: opts.claimId,
-    type: "document_uploaded",
-    summary: `Document received for request: ${request.title}`,
-    data: { source: "external_share", documentRequestId: request.id, fileId: opts.fileId },
-  }).catch(() => {});
+  // When running inside a caller's transaction, event recording is the
+  // caller's responsibility after commit — a rolled-back fulfil must not
+  // leave a "document received" audit event behind.
+  if (!tx) {
+    await recordClaimEvent({
+      claimId: opts.claimId,
+      type: "document_uploaded",
+      summary: `Document received for request: ${request.title}`,
+      data: { source: "external_share", documentRequestId: request.id, fileId: opts.fileId },
+    }).catch(() => {});
+  }
   return updated;
 }
 

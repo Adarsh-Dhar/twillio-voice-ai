@@ -1,9 +1,9 @@
 import { prisma } from "@workspace/db-prisma";
 
 /**
- * Benchmark retrieval. Only returns observations from datasets whose source
- * reliability is declared — never fabricates benchmarks. Callers must surface
- * sourceReliability alongside any comparison.
+ * Benchmark retrieval. Only returns observations from datasets that have been
+ * reviewed and approved by a platform administrator — never fabricates
+ * benchmarks. Callers must surface sourceReliability alongside any comparison.
  */
 
 export interface BenchmarkMatch {
@@ -15,10 +15,17 @@ export interface BenchmarkMatch {
   currency: string;
   sampleSize: number | null;
   source: string;
+  sourceUrl: string | null;
+  license: string | null;
+  methodology: string | null;
   sourceReliability: string;
+  approvalStatus: string;
   datasetEffectiveDate: Date | null;
   datasetExpiryDate: Date | null;
+  observedAt: Date | null;
 }
+
+const AUTHORITATIVE_RELIABILITY = ["official", "licensed"] as const;
 
 export async function findBenchmarks(opts: {
   procedureCode: string;
@@ -31,8 +38,13 @@ export async function findBenchmarks(opts: {
       procedureCode: { equals: opts.procedureCode, mode: "insensitive" },
       ...(opts.region ? { OR: [{ region: opts.region }, { region: null }] } : {}),
       dataset: {
+        approvalStatus: "approved",
+        sourceReliability: { in: [...AUTHORITATIVE_RELIABILITY] },
         ...(opts.jurisdiction ? { jurisdiction: opts.jurisdiction } : {}),
-        OR: [{ expiryDate: null }, { expiryDate: { gt: now } }],
+        AND: [
+          { OR: [{ effectiveDate: null }, { effectiveDate: { lte: now } }] },
+          { OR: [{ expiryDate: null }, { expiryDate: { gt: now } }] },
+        ],
       },
     },
     include: { dataset: true },
@@ -49,20 +61,33 @@ export async function findBenchmarks(opts: {
     currency: o.currency,
     sampleSize: o.sampleSize,
     source: o.dataset.source,
+    sourceUrl: o.dataset.sourceUrl,
+    license: o.dataset.license,
+    methodology: o.dataset.methodology,
     sourceReliability: o.dataset.sourceReliability,
+    approvalStatus: o.dataset.approvalStatus,
     datasetEffectiveDate: o.dataset.effectiveDate,
     datasetExpiryDate: o.dataset.expiryDate,
+    observedAt: o.observedAt,
   }));
 }
 
-/** Register a benchmark dataset + observations (admin/import path). */
+/**
+ * Register a benchmark dataset + observations. Imported datasets always land
+ * as `pending_review` / `unverified` — only an administrator approval can
+ * promote the reliability classification used by findBenchmarks().
+ */
 export async function importBenchmarkDataset(opts: {
   jurisdiction?: string | null;
   region?: string | null;
   procedureCode?: string | null;
   providerCategory?: string | null;
   source: string;
-  sourceReliability: "official" | "licensed" | "aggregator" | "unverified";
+  sourceUrl?: string | null;
+  license?: string | null;
+  methodology?: string | null;
+  provenanceHash?: string | null;
+  submittedBy?: string | null;
   effectiveDate?: Date | null;
   expiryDate?: Date | null;
   observations: {
@@ -83,7 +108,14 @@ export async function importBenchmarkDataset(opts: {
       procedureCode: opts.procedureCode ?? null,
       providerCategory: opts.providerCategory ?? null,
       source: opts.source,
-      sourceReliability: opts.sourceReliability,
+      sourceUrl: opts.sourceUrl ?? null,
+      license: opts.license ?? null,
+      methodology: opts.methodology ?? null,
+      provenanceHash: opts.provenanceHash ?? null,
+      submittedBy: opts.submittedBy ?? null,
+      // Submitters can never self-declare reliability — review decides.
+      sourceReliability: "unverified",
+      approvalStatus: "pending_review",
       effectiveDate: opts.effectiveDate ?? null,
       expiryDate: opts.expiryDate ?? null,
       observations: {

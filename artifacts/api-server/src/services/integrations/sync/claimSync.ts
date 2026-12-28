@@ -2,6 +2,7 @@ import { prisma } from "@workspace/db-prisma";
 import { createHash } from "crypto";
 import { createAdapter } from "../integrationRegistry";
 import { METHOD_CAPABILITY } from "../security/integrationPermissions";
+import { getIntegrationForClaim } from "./integrationForClaim";
 import { mapClaimPayload, mapExternalStatus } from "../normalization/statusMapper";
 import { normalizeResponse } from "../normalization/responseMapper";
 import { withRetry } from "./integrationRetries";
@@ -60,12 +61,9 @@ export async function syncClaimStatus(opts: {
   claimId: string;
   integrationId: string;
 }): Promise<{ ok: boolean; status?: string; reason?: string; externalStatus?: string | null }> {
-  const integration = await prisma.insurerIntegration.findUnique({
-    where: { id: opts.integrationId },
-    include: { credentials: { where: { status: "active" }, take: 1 } },
-  });
-  if (!integration) return { ok: false, reason: "integration not found" };
-  if (integration.status === "disabled") return { ok: false, reason: "integration is disabled" };
+  const resolved = await getIntegrationForClaim(opts.claimId, opts.integrationId);
+  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+  const { integration } = resolved;
 
   const ref = await prisma.externalClaimReference.findFirst({
     where: { claimId: opts.claimId, integrationId: integration.id },

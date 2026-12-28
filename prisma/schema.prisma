@@ -1134,6 +1134,9 @@ model ExternalShare {
   expiresAt     DateTime?
   revokedAt     DateTime?
   usedAt        DateTime?
+  maxUses       Int       @default(1)
+  useCount      Int       @default(0)
+  claimedAt     DateTime?
   createdAt     DateTime  @default(now())
 
   claim         Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
@@ -1324,6 +1327,16 @@ model CostBenchmarkDataset {
   expiryDate       DateTime?
   source           String    // publisher / dataset name — must be legally usable data
   sourceReliability String   @default("unverified") // official | licensed | aggregator | unverified
+  sourceUrl        String?
+  license          String?
+  methodology      String?   @db.Text
+  provenanceHash   String?
+
+  approvalStatus   String    @default("pending_review") // pending_review | approved | rejected | retired
+  submittedBy      String?
+  reviewedBy       String?
+  reviewedAt       DateTime?
+  rejectionReason  String?   @db.Text
 
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
@@ -1331,6 +1344,7 @@ model CostBenchmarkDataset {
   observations     CostBenchmarkObservation[]
 
   @@index([jurisdiction, procedureCode])
+  @@index([approvalStatus, sourceReliability])
 }
 
 model CostBenchmarkObservation {

@@ -18,9 +18,21 @@ export async function resolveCredential(reference: string): Promise<string | nul
     return process.env[name] ?? null;
   }
   if (reference.startsWith("sm://")) {
-    // External secret manager lookup would go here; until configured, treat
-    // as unavailable rather than guessing.
-    return null;
+    // External secret manager lookup. Requires SECRET_MANAGER_BASE_URL and
+    // SECRET_MANAGER_TOKEN in the deployment environment; the secret is
+    // fetched at call time and never persisted or logged.
+    const base = process.env.SECRET_MANAGER_BASE_URL;
+    const token = process.env.SECRET_MANAGER_TOKEN;
+    if (!base || !token) return null;
+    const path = reference.slice("sm://".length);
+    const res = await fetch(`${base.replace(/\/+$/, "")}/${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5_000),
+      redirect: "error",
+    }).catch(() => null);
+    if (!res || !res.ok) return null;
+    const secret = (await res.text()).trim();
+    return secret || null;
   }
   return null;
 }

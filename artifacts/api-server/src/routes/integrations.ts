@@ -46,8 +46,7 @@ router.get("/:id", asyncHandler(async (req, res) => {
     credentials: integration.credentials.map((c) => ({
       id: c.id, credentialType: c.credentialType, status: c.status,
       expiresAt: c.expiresAt, lastRotatedAt: c.lastRotatedAt,
-      // credentialReference intentionally included: it is a pointer, not a secret.
-      credentialReference: c.credentialReference,
+      // credentialReference is never returned — it reveals where secrets live.
     })),
   });
 }, "Failed to load integration"));

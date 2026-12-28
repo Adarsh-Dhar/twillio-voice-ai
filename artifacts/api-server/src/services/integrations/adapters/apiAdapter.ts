@@ -1,6 +1,10 @@
 import type { InsurerAdapter, AdapterCapabilities } from "../insurerAdapter";
 import { ALL_CAPABILITIES_OFF, unsupported } from "../insurerAdapter";
 import { resolveCredential } from "../security/integrationCredentials";
+import {
+  MAX_API_RESPONSE_BYTES,
+  resolveAllowedApiUrl,
+} from "../security/apiDestination";
 
 /**
  * Generic authorized-API adapter. Capabilities and endpoints come from the
@@ -34,15 +38,29 @@ export class ApiAdapter implements InsurerAdapter {
   }
 
   private async call(endpoint: string, body?: unknown): Promise<Record<string, unknown>> {
-    if (!this.baseUrl) throw new Error("API adapter has no configured baseUrl");
+    const baseUrl = this.baseUrl;
+    if (!baseUrl) throw new Error("API adapter has no configured baseUrl");
+    // SSRF guard: allowlisted host, https only, public DNS, relative path.
+    const url = await resolveAllowedApiUrl(baseUrl, endpoint);
     const headers = await this.authHeaders();
-    const res = await fetch(`${this.baseUrl}${endpoint}`, {
+    const res = await fetch(url, {
       method: body === undefined ? "GET" : "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(30_000),
+      redirect: "manual", // never follow redirects to another host
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`Insurer API attempted a redirect (status ${res.status}) — refused`);
+    }
+    const declared = Number(res.headers.get("content-length") ?? 0);
+    if (declared > MAX_API_RESPONSE_BYTES) {
+      throw new Error("Insurer API response exceeds the size limit");
+    }
     const text = await res.text();
+    if (text.length > MAX_API_RESPONSE_BYTES) {
+      throw new Error("Insurer API response exceeds the size limit");
+    }
     if (!res.ok) throw new Error(`Insurer API error ${res.status}: ${text.slice(0, 300)}`);
     try {
       const parsed: unknown = JSON.parse(text);
