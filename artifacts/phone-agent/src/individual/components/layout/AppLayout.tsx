@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { ArrowUpRight, CircleHelp, FileText, LogOut, Phone as PhoneIcon, ShieldCheck, Umbrella, Users } from 'lucide-react';
 import { Link, useLocation } from 'wouter';
 import { IconButton } from '@/components/shared/IconButton';
+import { NotificationInbox } from './NotificationInbox';
 import { Preferences } from './Preferences';
 import { useAuth } from '@/hooks/useAuth';
 
@@ -106,6 +107,8 @@ export function AppLayout({
             <span className="text-xs text-[hsl(var(--muted-foreground))]">{title}</span>
           </div>
           <div className="ml-auto flex items-center gap-2">
+            <NotificationInbox />
+
             <IconButton label="help" onClick={onPrefsOpen} className="h-9 w-9 rounded-full text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))]">
               <CircleHelp size={18} />
             </IconButton>

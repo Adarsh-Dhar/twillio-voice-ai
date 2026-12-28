@@ -55,81 +55,142 @@ function quietHoursDeferral(account: { timezone: string | null; quietHoursStart:
 }
 
 let timer: NodeJS.Timeout | null = null;
-let running = false;
 
-/** Finds due ClaimActions and enqueues idempotent NotificationOutbox rows. */
+interface DueReminderAction {
+  id: string;
+  claimId: string;
+  ownerId: string;
+  title: string;
+  category: string;
+  dueAt: Date | null;
+  nextReminderAt: Date;
+  reminderCount: number;
+}
+
+/**
+ * Atomically:
+ * 1. Locks due actions.
+ * 2. Creates idempotent notification records.
+ * 3. Advances their reminder schedule.
+ *
+ * Multiple server instances can execute this safely.
+ */
 export async function runReminderTick(now = new Date()): Promise<number> {
-  if (running) return 0;
-  running = true;
   try {
-    const due = await prisma.claimAction.findMany({
-      where: {
-        status: "active",
-        reminderEnabled: true,
-        nextReminderAt: { lte: now },
-        reminderCount: { lt: MAX_REMINDERS },
-      },
-      take: BATCH,
-      orderBy: { nextReminderAt: "asc" },
-      include: {
-        claim: { select: { id: true, ownerId: true, claimNumber: true } },
-      },
-    });
+    const enqueued = await prisma.$transaction(
+      async (tx) => {
+        const dueActions = await tx.$queryRaw<DueReminderAction[]>`
+          SELECT
+            ca."id",
+            ca."claimId",
+            c."ownerId",
+            ca."title",
+            ca."category",
+            ca."dueAt",
+            ca."nextReminderAt",
+            ca."reminderCount"
 
-    let enqueued = 0;
-    for (const action of due) {
-      try {
-        const owner = await prisma.account.findUnique({
-          where: { id: action.claim.ownerId },
-          select: { timezone: true, quietHoursStart: true, quietHoursEnd: true },
-        });
-        const availableAt = owner && isQuietHours(owner, now) ? quietHoursDeferral(owner, now) : now;
+          FROM "ClaimAction" AS ca
 
-        const result = await prisma.$transaction(async (tx) => {
-          // Re-check inside the transaction; complete/cancel may have raced us.
-          const fresh = await tx.claimAction.findUnique({ where: { id: action.id } });
-          if (!fresh || fresh.status !== "active" || !fresh.reminderEnabled || !fresh.nextReminderAt) {
-            return null;
-          }
-          const dedupeKey = `action-reminder:${fresh.id}:${fresh.nextReminderAt.toISOString()}`;
-          const outbox = await tx.notificationOutbox.upsert({
+          INNER JOIN "Claim" AS c
+            ON c."id" = ca."claimId"
+
+          WHERE
+            ca."status" = 'active'
+            AND ca."reminderEnabled" = TRUE
+            AND ca."nextReminderAt" IS NOT NULL
+            AND ca."nextReminderAt" <= ${now}
+            AND ca."reminderCount" < ${MAX_REMINDERS}
+
+          ORDER BY ca."nextReminderAt" ASC
+
+          LIMIT ${BATCH}
+
+          FOR UPDATE OF ca SKIP LOCKED
+        `;
+
+        let count = 0;
+
+        for (const action of dueActions) {
+          const owner = await tx.account.findUnique({
+            where: { id: action.ownerId },
+            select: {
+              timezone: true,
+              quietHoursStart: true,
+              quietHoursEnd: true,
+            },
+          });
+
+          const availableAt =
+            owner && isQuietHours(owner, now)
+              ? quietHoursDeferral(owner, now)
+              : now;
+
+          // This key identifies this exact reminder occurrence.
+          const dedupeKey =
+            `action-reminder:${action.id}:` +
+            action.nextReminderAt.toISOString();
+
+          await tx.notificationOutbox.upsert({
             where: { dedupeKey },
+
             create: {
-              ownerId: action.claim.ownerId,
+              ownerId: action.ownerId,
               claimId: action.claimId,
-              actionId: fresh.id,
+              actionId: action.id,
+
               dedupeKey,
               kind: "claim_action_reminder",
+
               payload: {
-                actionId: fresh.id,
-                claimId: fresh.claimId,
-                title: fresh.title,
-                category: fresh.category,
-                dueAt: fresh.dueAt?.toISOString() ?? null,
-                url: `/claims/${fresh.claimId}`,
+                title: action.title,
+                body: `A claim action needs your attention: ${action.title}`,
+                actionId: action.id,
+                claimId: action.claimId,
+                category: action.category,
+                dueAt: action.dueAt?.toISOString() ?? null,
+                url: `/claims/${action.claimId}`,
               } as object,
+
               availableAt,
             },
+
             update: {},
           });
-          const exhausted = fresh.reminderCount + 1 >= MAX_REMINDERS;
+
+          const nextCount = action.reminderCount + 1;
+          const exhausted = nextCount >= MAX_REMINDERS;
+
           await tx.claimAction.update({
-            where: { id: fresh.id },
+            where: { id: action.id },
+
             data: {
-              reminderCount: { increment: 1 },
-              nextReminderAt: exhausted ? null : computeNextReminderAt(now),
+              reminderCount: nextCount,
+              nextReminderAt: exhausted
+                ? null
+                : computeNextReminderAt(now),
             },
           });
-          return outbox;
-        });
-        if (result) enqueued++;
-      } catch (err) {
-        logger.error({ err, actionId: action.id }, "claim reminder enqueue failed");
+
+          count++;
+        }
+
+        return count;
+      },
+      {
+        timeout: 30_000,
+        maxWait: 10_000,
       }
-    }
+    );
+
     return enqueued;
-  } finally {
-    running = false;
+  } catch (err) {
+    logger.error(
+      { err },
+      "claim reminder transaction failed"
+    );
+
+    throw err;
   }
 }
 

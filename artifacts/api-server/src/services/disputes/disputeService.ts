@@ -216,8 +216,25 @@ export async function saveSettlementLineItems(
 
   const verified = await verifyItemSources(claimId, dispute.claim.ownerId, items as EnrichedItem[]);
 
-  await prisma.$transaction(async (tx) => {
-    const previous = await tx.settlementLineItem.aggregate({
+  await prisma.$transaction(
+    async (tx) => {
+      // Lock the parent dispute so concurrent saves serialize on the version
+      // calculation. (Multiple line items legitimately share a version, so the
+      // dispute row — not SettlementLineItem — is the synchronization point.)
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id"
+        FROM "ClaimDispute"
+        WHERE
+          "id" = ${disputeId}
+          AND "claimId" = ${claimId}
+        FOR UPDATE
+      `;
+
+      if (locked.length === 0) {
+        throw new DisputeValidationError("Dispute not found");
+      }
+
+      const previous = await tx.settlementLineItem.aggregate({
       where: { disputeId },
       _max: { comparisonVersion: true },
     });
@@ -259,7 +276,12 @@ export async function saveSettlementLineItems(
         currency: computation.currency,
       },
     });
-  });
+    },
+    {
+      timeout: 30_000,
+      maxWait: 10_000,
+    }
+  );
 
   // Log reconciliation gaps instead of silently altering claim-level totals.
   if (computation.unexplainedDifferences.length > 0) {

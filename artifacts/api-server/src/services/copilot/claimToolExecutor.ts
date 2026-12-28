@@ -26,33 +26,126 @@ function clipText(s: string, n = 500): string {
   return s.length > n ? `${s.slice(0, n)}…` : s;
 }
 
-async function searchDocuments(claimId: string, query: string): Promise<ToolResult> {
-  const terms = query.toLowerCase().split(/\s+/).filter((t) => t.length > 2).slice(0, 8);
-  if (terms.length === 0) return { ok: true, data: [], citations: [] };
+async function searchDocuments(
+  claimId: string,
+  ownerId: string,
+  query: string
+): Promise<ToolResult> {
+  const terms = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((term) => term.length > 2)
+    .slice(0, 8);
+
+  if (terms.length === 0) {
+    return {
+      ok: true,
+      data: [],
+      citations: [],
+    };
+  }
+
+  // First verify claim ownership and retrieve its linked policy.
+  const claim = await prisma.claim.findFirst({
+    where: {
+      id: claimId,
+      ownerId,
+    },
+    select: {
+      id: true,
+      policyId: true,
+    },
+  });
+
+  if (!claim) {
+    return {
+      ok: false,
+      citations: [],
+      error: "Claim not found",
+    };
+  }
+
+  // Include documents belonging directly to the claim,
+  // plus documents attached to its linked insurance policy.
+  const fileScope = [
+    { claimId: claim.id },
+    ...(claim.policyId
+      ? [{ policyId: claim.policyId }]
+      : []),
+  ];
+
   const pages = await prisma.documentPage.findMany({
-    where: { file: { claimId } },
-    select: { id: true, fileId: true, pageNumber: true, textContent: true, file: { select: { filename: true } } },
+    where: {
+      file: {
+        is: {
+          ownerId,
+          OR: fileScope,
+        },
+      },
+    },
+
+    select: {
+      id: true,
+      fileId: true,
+      pageNumber: true,
+      textContent: true,
+
+      file: {
+        select: {
+          filename: true,
+          documentType: true,
+          policyId: true,
+          claimId: true,
+        },
+      },
+    },
+
     take: 400,
   });
+
   const hits = pages
-    .map((p) => {
-      const hay = p.textContent.toLowerCase();
-      const score = terms.reduce((n, t) => n + (hay.includes(t) ? 1 : 0), 0);
-      return { p, score };
+    .map((page) => {
+      const haystack = page.textContent.toLowerCase();
+
+      const score = terms.reduce(
+        (total, term) =>
+          total + (haystack.includes(term) ? 1 : 0),
+        0
+      );
+
+      return {
+        page,
+        score,
+      };
     })
-    .filter((h) => h.score > 0)
+    .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, 8);
+
   return {
     ok: true,
-    data: hits.map(({ p }) => ({
-      file: p.file.filename,
-      fileId: p.fileId,
-      page: p.pageNumber,
-      snippet: clipText(p.textContent.replace(/\s+/g, " ").trim(), 300),
+
+    data: hits.map(({ page }) => ({
+      file: page.file.filename,
+      documentType: page.file.documentType,
+      fileId: page.fileId,
+      page: page.pageNumber,
+      sourceType: page.file.policyId
+        ? "policy"
+        : "claim",
+
+      snippet: clipText(
+        page.textContent.replace(/\s+/g, " ").trim(),
+        300
+      ),
     })),
-    citations: hits.map(({ p }) => ({
-      type: "document" as const, id: p.id, label: `${p.file.filename} p.${p.pageNumber}`, fileId: p.fileId, page: p.pageNumber,
+
+    citations: hits.map(({ page }) => ({
+      type: "document" as const,
+      id: page.id,
+      label: `${page.file.filename} p.${page.pageNumber}`,
+      fileId: page.fileId,
+      page: page.pageNumber,
     })),
   };
 }
@@ -97,7 +190,11 @@ export async function executeClaimTool(
       };
 
     case "search_claim_documents":
-      return searchDocuments(claimId, String(args.query ?? args.q ?? ""));
+      return searchDocuments(
+        claimId,
+        ownerId,
+        String(args.query ?? args.q ?? "")
+      );
 
     case "get_missing_evidence":
       return {

@@ -118,6 +118,57 @@ describe("reminder worker", () => {
     // A reminder is a notification only — no Call row may be created.
     expect(await prisma.call.count({ where: { claimId: claim.id } })).toBe(0);
   });
+
+  it("does not duplicate reminders across concurrent workers", async () => {
+    const { owner, claim } = await fixture();
+
+    const past = new Date(Date.now() - 60_000);
+
+    const { action } = await proposeClaimAction({
+      claimId: claim.id,
+      title: "Concurrent reminder test",
+      category: "insurer_follow_up",
+      requiresApproval: false,
+      sourceType: "user",
+      actorId: owner.id,
+      dueAt: past,
+    });
+
+    await prisma.claimAction.update({
+      where: { id: action.id },
+      data: { nextReminderAt: past },
+    });
+
+    const results = await Promise.all([
+      runReminderTick(new Date()),
+      runReminderTick(new Date()),
+    ]);
+
+    expect(results.reduce((a, b) => a + b, 0)).toBe(1);
+
+    const updated = await prisma.claimAction.findUnique({
+      where: { id: action.id },
+    });
+
+    expect(updated?.reminderCount).toBe(1);
+    expect(updated?.nextReminderAt).not.toBeNull();
+
+    const notificationCount =
+      await prisma.notificationOutbox.count({
+        where: {
+          actionId: action.id,
+          kind: "claim_action_reminder",
+        },
+      });
+
+    expect(notificationCount).toBe(1);
+
+    expect(
+      await prisma.call.count({
+        where: { claimId: claim.id },
+      })
+    ).toBe(0);
+  });
 });
 
 describe("extractProposedActions", () => {
