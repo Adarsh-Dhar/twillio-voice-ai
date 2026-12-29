@@ -1,3 +1,4 @@
+import Decimal from "decimal.js";
 import { prisma } from "@workspace/db-prisma";
 import { normalizeText } from "../documents/sourceVerifier";
 import { versionForDate } from "./policyVersioning";
@@ -47,17 +48,48 @@ interface ClaimFactView {
   fileId: string | null;
   sourcePage: number | null;
   sourceQuote: string | null;
+  currency: string | null;
 }
 
 function claimFactText(facts: ClaimFactView[]): string {
   return facts.map((f) => `${f.key} ${f.value}`).join(" ");
 }
 
-function toNumber(v: unknown): number | null {
-  if (typeof v === "number" && Number.isFinite(v)) return v;
+function toDecimal(v: unknown): Decimal | null {
+  if (typeof v === "number" && Number.isFinite(v)) {
+    try {
+      return new Decimal(v);
+    } catch {
+      return null;
+    }
+  }
   if (typeof v === "string") {
-    const n = Number(v.replace(/[,%\s]/g, ""));
-    if (Number.isFinite(n)) return n;
+    try {
+      const amount = new Decimal(v.replace(/[,%\s]/g, ""));
+      return amount.isFinite() ? amount : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function normalizeCurrency(currency: string | null | undefined): string | null {
+  const normalized = currency?.trim().toUpperCase();
+  return normalized || null;
+}
+
+function toNumber(v: unknown): number | null {
+  const amount = toDecimal(v);
+  if (amount == null || !amount.isInteger() || amount.abs().gt(Number.MAX_SAFE_INTEGER)) return null;
+  return amount.toNumber();
+}
+
+function verifiedFinancialAmount(facts: ClaimFactView[]): { amount: Decimal; currency: string | null } | null {
+  for (const f of facts) {
+    if (!f.verified || !/amount|claimed|bill|total/i.test(f.key) || !hasUsableSource(f)) continue;
+    const amount = toDecimal(f.value);
+    if (amount != null) return { amount, currency: normalizeCurrency(f.currency) };
   }
   return null;
 }
@@ -75,15 +107,6 @@ function findClaimDate(facts: ClaimFactView[]): Date | null {
 
 function hasUsableSource(f: ClaimFactView): boolean {
   return !!f.fileId && f.sourcePage != null && !!f.sourceQuote?.trim();
-}
-
-function verifiedFinancialAmount(facts: ClaimFactView[]): number | null {
-  for (const f of facts) {
-    if (!f.verified || !/amount|claimed|bill|total/i.test(f.key) || !hasUsableSource(f)) continue;
-    const amount = toNumber(f.value);
-    if (amount != null) return amount;
-  }
-  return null;
 }
 
 function daysBetween(a: Date, b: Date): number {
@@ -124,6 +147,7 @@ export async function evaluateClaimCoverage(opts: {
           fileId: true,
           sourcePage: true,
           sourceQuote: true,
+          currency: true,
         },
       },
     },
@@ -157,11 +181,14 @@ export async function evaluateClaimCoverage(opts: {
     fileId: f.fileId,
     sourcePage: f.sourcePage,
     sourceQuote: f.sourceQuote,
+    currency: f.currency,
   }));
   const verifiedFacts = facts.filter((f) => f.verified);
   const factText = claimFactText(verifiedFacts);
   const factKeywords = keywords(factText);
-  const claimAmount = verifiedFinancialAmount(verifiedFacts);
+  const financialAmount = verifiedFinancialAmount(verifiedFacts);
+  const claimAmount = financialAmount?.amount ?? null;
+  const claimCurrency = financialAmount?.currency ?? normalizeCurrency(claim.policy?.currency);
   const claimDate = findClaimDate(verifiedFacts);
   const policyStart = claim.policy?.effectiveFrom ?? version.effectiveFrom ?? null;
 
@@ -250,18 +277,28 @@ export async function evaluateClaimCoverage(opts: {
       case "co_payment":
       case "sub_limit": {
         limitChecks++;
-        const amount = rule.amountLimit != null ? Number(rule.amountLimit) : null;
-        const pct = rule.percentageLimit != null ? Number(rule.percentageLimit) : null;
-        if (claimAmount != null && (amount != null || pct != null)) {
-          const threshold = amount ?? (claimAmount * (pct ?? 0)) / 100;
-          result = claimAmount > threshold ? "limit_applies" : "matched";
-          detail = amount != null
-            ? `Claim amount ${claimAmount} vs limit ${amount} ${rule.currency}.`
-            : `Claim amount ${claimAmount} vs ${pct}% of claimed.`;
-        } else {
+        const amount = toDecimal(rule.amountLimit);
+        const pct = toDecimal(rule.percentageLimit);
+        const ruleCurrency = normalizeCurrency(rule.currency) ?? normalizeCurrency(claim.policy?.currency);
+
+        if (amount == null && pct == null) {
           result = "requires_review";
           needsReview++;
-          detail = "Limit rule exists but claim amount or limit value is missing.";
+          detail = "Limit rule exists but its numeric limit value is missing.";
+        } else if (claimAmount == null || (amount != null && !claimCurrency) || (amount != null && !ruleCurrency)) {
+          result = "requires_review";
+          needsReview++;
+          detail = "Limit rule exists but claim or rule currency is missing; monetary comparison cannot be established.";
+        } else if (amount != null && claimCurrency !== ruleCurrency) {
+          result = "requires_review";
+          needsReview++;
+          detail = `Claim amount currency ${claimCurrency} does not match the policy limit currency ${ruleCurrency}; monetary comparison requires review.`;
+        } else {
+          const threshold = amount ?? claimAmount.mul(pct ?? 0).div(100);
+          result = claimAmount.gt(threshold) ? "limit_applies" : "matched";
+          detail = amount != null
+            ? `Claim amount ${claimAmount.toString()} ${claimCurrency} vs limit ${amount.toString()} ${ruleCurrency}.`
+            : `Claim amount ${claimAmount.toString()} ${claimCurrency} vs ${pct?.toString() ?? "0"}% of claimed.`;
         }
         break;
       }
