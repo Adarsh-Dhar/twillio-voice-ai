@@ -10,7 +10,7 @@ const button = 'rounded-full border border-card-border px-3 py-1.5 text-xs disab
 export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }) {
   const { toast } = useToast();
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({ name: '', role: 'other', phone: '', email: '', organization: '', communicationAllowed: false });
+  const [form, setForm] = useState({ name: '', role: 'other', phone: '', email: '', organization: '', communicationAllowed: false, emailAllowed: false, smsAllowed: false });
   const [showForm, setShowForm] = useState(false);
   const parties = claim.parties ?? [];
 
@@ -76,12 +76,22 @@ export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }
               checked={form.communicationAllowed}
               onChange={(e) => setForm({ ...form, communicationAllowed: e.target.checked })}
             />
-            I authorize ClaimMate to contact this party about this claim.
+            I authorize ClaimMate to call this party about this claim.
           </label>
+          <div className="mt-1 flex flex-wrap gap-4 pl-6 text-xs text-muted-foreground">
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={form.emailAllowed} onChange={(e) => setForm({ ...form, emailAllowed: e.target.checked })} />
+              May email this party
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={form.smsAllowed} onChange={(e) => setForm({ ...form, smsAllowed: e.target.checked })} />
+              May SMS this party
+            </label>
+          </div>
           <div className="mt-2 flex gap-2">
             <button className={button} disabled={busy || !form.name.trim()} onClick={async () => {
               if (await api('', 'POST', { ...form, phone: form.phone || undefined, email: form.email || undefined, organization: form.organization || undefined })) {
-                setForm({ name: '', role: 'other', phone: '', email: '', organization: '', communicationAllowed: false }); setShowForm(false);
+                setForm({ name: '', role: 'other', phone: '', email: '', organization: '', communicationAllowed: false, emailAllowed: false, smsAllowed: false }); setShowForm(false);
               }
             }}>{busy && <LoaderCircle className="mr-1 inline h-3 w-3 animate-spin" />}Save</button>
             <button className={button} onClick={() => setShowForm(false)}>Cancel</button>
@@ -102,6 +112,14 @@ export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }
                   <span className={p.communicationAllowed ? 'text-green-700' : 'text-amber-700'}>
                     {p.communicationAllowed ? 'calls authorized' : 'calls not authorized'}
                   </span>
+                  {' · '}
+                  <span className={p.emailAllowed ? 'text-green-700' : 'text-muted-foreground'}>
+                    email {p.emailAllowed ? 'allowed' : 'off'}
+                  </span>
+                  {' · '}
+                  <span className={p.smsAllowed ? 'text-green-700' : 'text-muted-foreground'}>
+                    SMS {p.smsAllowed ? 'allowed' : 'off'}
+                  </span>
                 </p>
               </div>
               <div className="flex gap-1">
@@ -116,7 +134,19 @@ export function PartiesTab({ claim, reload }: { claim: any; reload: () => void }
                   disabled={busy}
                   onClick={() => api(`/${p.id}`, 'PATCH', { communicationAllowed: !p.communicationAllowed })}
                   title={p.communicationAllowed ? 'Revoke call authorization' : 'Authorize calls'}
-                >{p.communicationAllowed ? 'Revoke' : 'Authorize'}</button>
+                >{p.communicationAllowed ? 'Revoke calls' : 'Authorize calls'}</button>
+                <button
+                  className={button}
+                  disabled={busy}
+                  onClick={() => api(`/${p.id}`, 'PATCH', { emailAllowed: !p.emailAllowed })}
+                  title={p.emailAllowed ? 'Revoke email permission' : 'Allow email'}
+                >{p.emailAllowed ? 'Revoke email' : 'Allow email'}</button>
+                <button
+                  className={button}
+                  disabled={busy}
+                  onClick={() => api(`/${p.id}`, 'PATCH', { smsAllowed: !p.smsAllowed })}
+                  title={p.smsAllowed ? 'Revoke SMS permission' : 'Allow SMS'}
+                >{p.smsAllowed ? 'Revoke SMS' : 'Allow SMS'}</button>
                 <button className={button} disabled={busy} onClick={async () => { if (window.confirm(`Remove ${p.name} from this claim?`)) await api(`/${p.id}`, 'DELETE'); }}>Remove</button>
               </div>
             </div>

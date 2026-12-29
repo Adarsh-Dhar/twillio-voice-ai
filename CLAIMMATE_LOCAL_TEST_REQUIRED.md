@@ -2,7 +2,96 @@
 
 Code-only work stops here. Everything below needs your machine, credentials or a phone.
 
-## Latest run (Mac, 2026-12-29 — coverage currency correction)
+## Latest run (Mac, 2026-12-29 — agent guardrails final verification)
+
+All commands run from the repo root on this machine against `TEST_DATABASE_URL`
+(`phone_agent_test` on localhost:5435). Every result below was executed.
+
+| Check | Result |
+|---|---|
+| `pnpm run typecheck` | passed — strict `tsc --build` libs + `tsc --noEmit` api-server & phone-agent, zero errors |
+| `pnpm exec prisma validate --schema prisma/schema.prisma` | passed — schema valid |
+| `DATABASE_URL="$TEST_DATABASE_URL" pnpm exec prisma migrate deploy` | passed — 44 migrations, none pending (guardrails migration already applied) |
+| `pnpm run build` | passed — Prisma Client 6.19.3, api-server esbuild bundle 7.0 MB, phone-agent Vite build (1768 modules); same known sourcemap warnings for `tooltip.tsx`/`label.tsx`, exit 0 |
+| `pnpm --filter @workspace/api-server test` | **519 passed / 0 failed / 0 skipped — 77 test files, ~27s** (one transient `localhost:5435` connection blip mid-run; the affected file passes cleanly on re-run and the full suite re-run is fully green) |
+
+Work completed in this pass (the four remaining engineering tasks):
+
+1. **Copilot consequential-action approval** — `ClaimCopilotPendingAction`
+   model + migration `20261229000000_claimmate_agent_guardrails`;
+   `copilotPendingActions.ts` service (create/list/approve/reject with atomic
+   pending→executing claim, expiry, idempotency keys, `needs_reconciliation`
+   on ambiguous provider errors); approval endpoints under
+   `/conversations/:conversationId/pending-actions`; `executeClaimTool`
+   rejects consequential tools without an approved pending-action context;
+   `ClaimCopilotPanel.tsx` approval cards.
+   Tests: `copilotPendingActions.test.ts` (8), plus copilot cases in
+   `autoEngagement.test.ts`.
+2. **Email/SMS document-request delivery** — `ClaimParty.emailAllowed` /
+   `smsAllowed`, `DocumentRequestDelivery` model,
+   `documentRequestDelivery.ts` (Twilio SMS + Resend email, channel
+   permission checks, masked recipients, provider IDs, no raw share tokens
+   persisted), wired into `send_document_request` after approval.
+   `CLAIM_DOCUMENT_DELIVERY_ENABLED` defaults off. Tests:
+   `documentRequestDelivery.test.ts`.
+3. **Source-verified appeal deadlines** — analyze route loads the selected
+   `ContactFile` + `DocumentPage` text with page markers; validator returns
+   `deadlineAt` only for verbatim page-verified quotes, otherwise
+   `suggestedDeadlineAt` + proposed (non-active) action; new
+   `deadlineVerificationStatus` / `deadlineSourcePage` /
+   `deadlineSourceQuote` / `deadlineConfirmedBy` / `deadlineConfirmedAt`
+   fields; `POST /:disputeId/deadline/confirm` for owner confirmation.
+   Tests: `appealDeadlineSource.test.ts` (6, HTTP-level through the real
+   routes with a mocked analyzer) + validator cases in `autoEngagement.test.ts`.
+4. **Durable automatic calls** — `ClaimAutoCallAttempt` model; atomic
+   budget reservation under a `SELECT ... FOR UPDATE` claim lock;
+   request→reserve→initiate→queued/failed/unknown lifecycle; Twilio dial
+   happens after commit; ambiguous timeouts become `unknown` (never
+   redialled); stale `initiating` recovery; reminder worker enqueues the
+   attempt inside the same transaction that advances the reminder;
+   `CLAIM_AUTO_CALLS_ENABLED` now opt-in (default disabled, also disabled
+   under vitest unless `CLAIM_AUTO_CALLS_IN_TESTS=true`).
+   Tests: `autoCallReliability.test.ts` (11) + auto-call cases in
+   `autoEngagement.test.ts`.
+
+Fixes made during verification: a syntax error in `claimToolExecutor.ts`
+(stray `;` breaking a ternary), `schema.prod.prisma` resynced to
+`schema.prisma`, and three stale assertions in `copilotPendingActions.test.ts`.
+
+Files changed/added in this pass:
+
+- New: `src/services/copilot/copilotPendingActions.ts`,
+  `src/services/coordination/documentRequestDelivery.ts`,
+  `src/services/__tests__/copilotPendingActions.test.ts`,
+  `src/services/__tests__/documentRequestDelivery.test.ts`,
+  `src/services/__tests__/appealDeadlineSource.test.ts`,
+  `src/services/__tests__/autoCallReliability.test.ts`,
+  `prisma/migrations/20261229000000_claimmate_agent_guardrails/`
+- Modified: `prisma/schema.prisma`, `prisma/schema.prod.prisma`,
+  `.env.example`, `src/services/copilot/{claimCopilot,claimTools,claimToolExecutor,claimResponseFormatter}.ts`,
+  `src/routes/{claimCopilot,claimDisputes,claimCoordination}.ts`,
+  `src/services/coordination/{coordinationExecutor,documentRequests}.ts`,
+  `src/services/disputes/appealDeadline.ts`,
+  `src/services/parties/partyService.ts`,
+  `src/services/actions/{autoCallService,claimReminderWorker}.ts`,
+  `src/services/__tests__/autoEngagement.test.ts`,
+  `artifacts/phone-agent/.../copilot/ClaimCopilotPanel.tsx`,
+  `.../coordination/DocumentRequestList.tsx`,
+  `.../tabs/{DisputesTab,PartiesTab}.tsx`
+
+Still required externally before real-world use:
+
+- `TWILIO_SMS_FROM_NUMBER` (SMS-capable number) for document-request SMS.
+- `RESEND_API_KEY` + `RESEND_FROM_EMAIL` (verified sending domain) for email.
+- `CLAIM_DOCUMENT_DELIVERY_ENABLED=true` and `CLAIM_AUTO_CALLS_ENABLED=true`
+  only after sandbox testing — both default off.
+- Real Gemini key for live copilot/dispute analysis (tests mock it).
+
+Manual tests still outstanding: real SMS/email delivery to a sandbox
+party, a real consented outbound call end-to-end, and insurer-partner
+sandbox verification before claiming any insurer integration works.
+
+## Previous run (Mac, 2026-12-29 — coverage currency correction)
 
 | Check | Result |
 |---|---|

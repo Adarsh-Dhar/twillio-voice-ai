@@ -1,7 +1,8 @@
 import { callGeminiChat, GeminiApiError } from "../geminiText";
 import { buildClaimContext, type ClaimContext } from "./claimContext";
-import { CLAIM_TOOLS, isClaimTool } from "./claimTools";
+import { CLAIM_TOOLS, CONSEQUENTIAL_TOOLS, isClaimTool } from "./claimTools";
 import { executeClaimTool, type Citation, type ToolResult } from "./claimToolExecutor";
+import { createCopilotPendingAction } from "./copilotPendingActions";
 import { buildCitations } from "./claimCitationBuilder";
 import { formatCopilotResponse, type CopilotResponse } from "./claimResponseFormatter";
 
@@ -36,10 +37,11 @@ Tool argument hints:
 Rules:
 - Use tools when the context summary is insufficient. Do not call the same tool twice with the same args.
 - propose_claim_action and draft_claim_appeal only create drafts/proposals for the user to approve — say so.
-- initiate_claim_call places a real consent-first phone call to a claim party. It only succeeds when the party allows communication, the number is allowlisted, and daily/quiet-hour limits permit — if it returns callPlaced:false, relay the reason.
-- send_document_request creates a document request AND its secure upload link; give the user the link to pass to the party.
-- schedule_claim_follow_up creates an active insurer follow-up; the system will auto-dial the responsible party at the next reminder within the same limits.
-- coordinate_claim runs the coordination plan now: it auto-creates secure upload links for pending requests and schedules overdue-party follow-ups.
+- initiate_claim_call, send_document_request, schedule_claim_follow_up and coordinate_claim are CONSEQUENTIAL: they never run inside this conversation. When you request one, a confirmation card is shown to the policyholder; tell them it is awaiting their approval and do NOT claim it already happened.
+- initiate_claim_call places a real consent-first phone call to a claim party once approved. It only succeeds when the party allows communication, the number is allowlisted, and daily/quiet-hour limits permit.
+- send_document_request creates a document request AND its secure upload link once approved; give the user the link to pass to the party.
+- schedule_claim_follow_up creates an active insurer follow-up once approved; the system will auto-dial the responsible party at the next reminder within the same limits.
+- coordinate_claim runs the coordination plan once approved: it auto-creates secure upload links for pending requests and schedules overdue-party follow-ups.
 - You cannot submit appeals to the insurer or change claim records directly. Appeals stay as drafts until the user sends them.
 - Keep answers concise and concrete. Mention document names/pages when citing evidence.`;
 
@@ -69,6 +71,7 @@ export interface CopilotHistoryTurn {
 export async function answerClaimQuestion(opts: {
   ownerId: string;
   claimId: string;
+  conversationId: string;
   userMessage: string;
   history?: CopilotHistoryTurn[];
 }): Promise<CopilotResponse> {
@@ -87,6 +90,7 @@ export async function answerClaimQuestion(opts: {
   const citations: Citation[] = [];
   const toolCalls: { tool: string; ok: boolean }[] = [];
   const usedTools = new Set<string>();
+  const pendingActions: NonNullable<CopilotResponse["pendingActions"]> = [];
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     const res = await callGeminiChat({
@@ -101,11 +105,11 @@ export async function answerClaimQuestion(opts: {
       parsed = JSON.parse(res.text);
     } catch {
       // Model answered in plain text despite json mode — treat as final answer.
-      return formatCopilotResponse(res.text, buildCitations(citations), toolCalls);
+      return formatCopilotResponse(res.text, buildCitations(citations), toolCalls, pendingActions);
     }
 
     if (typeof parsed?.answer === "string" && parsed.answer.trim()) {
-      return formatCopilotResponse(parsed.answer, buildCitations(citations), toolCalls);
+      return formatCopilotResponse(parsed.answer, buildCitations(citations), toolCalls, pendingActions);
     }
 
     const tool = typeof parsed?.tool === "string" ? parsed.tool : null;
@@ -114,6 +118,7 @@ export async function answerClaimQuestion(opts: {
         typeof parsed?.answer === "string" ? parsed.answer : "I can only help with this claim's records. Try rephrasing.",
         buildCitations(citations),
         toolCalls,
+        pendingActions,
       );
     }
 
@@ -124,6 +129,45 @@ export async function answerClaimQuestion(opts: {
       continue;
     }
     usedTools.add(dedupeKey);
+
+    // Consequential tools never execute inside the model loop — they become
+    // pending actions the policyholder must explicitly approve.
+    if (CONSEQUENTIAL_TOOLS.has(tool)) {
+      try {
+        const pending = await createCopilotPendingAction({
+          ownerId: opts.ownerId,
+          claimId: opts.claimId,
+          conversationId: opts.conversationId,
+          toolName: tool,
+          arguments: args as Record<string, unknown>,
+        });
+        pendingActions.push({
+          id: pending.id,
+          toolName: pending.toolName,
+          title: pending.title,
+          description: pending.description,
+          status: pending.status,
+          expiresAt: pending.expiresAt,
+        });
+        toolCalls.push({ tool, ok: true });
+        messages.push({ role: "assistant", content: JSON.stringify({ tool, args, pendingActionId: pending.id }) });
+        messages.push({
+          role: "user",
+          content:
+            `Action prepared for user approval (pending action ${pending.id}). ` +
+            `Do not execute it. Explain what is awaiting approval and that nothing has happened yet.`,
+        });
+        continue;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "could not prepare action";
+        toolCalls.push({ tool, ok: false });
+        messages.push({
+          role: "user",
+          content: `TOOL RESULT (${tool}): ${JSON.stringify({ error: message }).slice(0, 20_000)}\n\nContinue: call another tool or give the final {"answer": ...}.`,
+        });
+        continue;
+      }
+    }
 
     let result: ToolResult;
     try {
@@ -148,6 +192,7 @@ export async function answerClaimQuestion(opts: {
     "I gathered the claim details but couldn't compose a final answer. Please try again.",
     buildCitations(citations),
     toolCalls,
+    pendingActions,
   );
 }
 

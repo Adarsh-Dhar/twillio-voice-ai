@@ -73,6 +73,7 @@ model Account {
   insurerPolicies           InsurancePolicy[]  @relation("PolicyInsurer")
   claimPartyContacts        ClaimParty[]       @relation("ClaimPartyContact")
   copilotConversations      ClaimCopilotConversation[]
+  copilotPendingActions     ClaimCopilotPendingAction[]
   notificationOutbox        NotificationOutbox[]
 
   @@index([ownerId])
@@ -528,6 +529,9 @@ model Claim {
   integrationEvents IntegrationEvent[]
   slaClocks        SLAClock[]
   workflowEventOutbox WorkflowEventOutbox[]
+  copilotPendingActions ClaimCopilotPendingAction[]
+  autoCallAttempts ClaimAutoCallAttempt[]
+  documentRequestDeliveries DocumentRequestDelivery[]
 
   @@index([contactId])
   @@index([ownerId])
@@ -787,6 +791,8 @@ model ClaimParty {
   email       String?
 
   communicationAllowed Boolean @default(false)
+  emailAllowed   Boolean @default(false)
+  smsAllowed     Boolean @default(false)
   notes       String?
 
   createdAt   DateTime @default(now())
@@ -802,6 +808,7 @@ model ClaimParty {
   accessGrants         PartyAccessGrant[]
   externalShares       ExternalShare[]
   documentRequests     DocumentRequest[]
+  documentRequestDeliveries DocumentRequestDelivery[]
 
   @@index([claimId, role])
 }
@@ -901,6 +908,12 @@ model ClaimDispute {
 
   deadlineAt  DateTime?
 
+  deadlineVerificationStatus String   @default("unverified") // unverified | source_verified | user_confirmed
+  deadlineSourcePage         Int?
+  deadlineSourceQuote        String?  @db.Text
+  deadlineConfirmedBy        String?
+  deadlineConfirmedAt        DateTime?
+
   analysis          Json?
   analysisUpdatedAt DateTime?
 
@@ -984,6 +997,7 @@ model ClaimCopilotConversation {
   owner   Account                @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   claim   Claim                  @relation(fields: [claimId], references: [id], onDelete: Cascade)
   messages ClaimCopilotMessage[]
+  pendingActions ClaimCopilotPendingAction[]
 
   @@index([ownerId, claimId])
 }
@@ -1002,6 +1016,44 @@ model ClaimCopilotMessage {
   conversation ClaimCopilotConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@index([conversationId, createdAt])
+}
+
+model ClaimCopilotPendingAction {
+  id             String   @id @default(cuid())
+  ownerId        String
+  claimId        String
+  conversationId String
+
+  toolName       String
+  arguments      Json
+
+  title          String
+  description    String   @db.Text
+
+  status         String   @default("pending") // pending | approved | executing | executed | rejected | expired | failed | needs_reconciliation
+  idempotencyKey String   @unique
+
+  expiresAt      DateTime
+
+  approvedAt     DateTime?
+  approvedBy     String?
+
+  startedAt      DateTime?
+  completedAt    DateTime?
+
+  result         Json?
+  error          String?  @db.Text
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  owner        Account                     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  claim        Claim                       @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  conversation ClaimCopilotConversation    @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, status, expiresAt])
+  @@index([claimId, status])
+  @@index([conversationId, status])
 }
 
 model NotificationOutbox {
@@ -1169,6 +1221,7 @@ model DocumentRequest {
 
   claim         Claim     @relation(fields: [claimId], references: [id], onDelete: Cascade)
   party         ClaimParty? @relation(fields: [partyId], references: [id], onDelete: SetNull)
+  deliveries    DocumentRequestDelivery[]
 
   @@index([claimId, status])
   @@index([partyId])
@@ -1387,6 +1440,64 @@ model ValuationRun {
 }
 
 // ── Phase 7: automated case management ─────────────────────────────────────
+
+model DocumentRequestDelivery {
+  id                String   @id @default(cuid())
+  requestId         String
+  claimId           String
+  partyId           String?
+
+  channel           String   // email | sms
+  provider          String   // resend | twilio
+  status            String   @default("queued") // queued | sent | delivered | failed | unknown
+
+  recipientMasked   String?
+  providerMessageId String?
+  idempotencyKey    String   @unique
+
+  attempts          Int      @default(0)
+  lastError         String?  @db.Text
+
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  request           DocumentRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  claim             Claim           @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  party             ClaimParty?     @relation(fields: [partyId], references: [id], onDelete: SetNull)
+
+  @@index([claimId, status])
+  @@index([requestId])
+}
+
+model ClaimAutoCallAttempt {
+  id             String   @id @default(cuid())
+  claimId        String
+  ownerId        String
+  actionId       String?
+  partyId        String?
+
+  source         String   // auto_reminder | copilot | coordination
+  idempotencyKey String   @unique
+
+  status         String   @default("requested") // requested | reserved | initiating | queued | failed | unknown | skipped
+  providerSid    String?  @unique
+
+  requestedAt    DateTime @default(now())
+  startedAt      DateTime?
+  completedAt    DateTime?
+
+  lastError      String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  claim Claim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+
+  @@index([claimId, status, createdAt])
+  @@index([actionId, createdAt])
+}
 
 model WorkflowDefinition {
   id             String   @id @default(cuid())

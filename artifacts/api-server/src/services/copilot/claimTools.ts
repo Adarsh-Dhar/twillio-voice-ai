@@ -86,3 +86,115 @@ export const CONSEQUENTIAL_TOOLS: ReadonlySet<ClaimToolName> = new Set([
 export function isClaimTool(name: string): name is ClaimToolName {
   return (CLAIM_TOOLS as readonly string[]).includes(name);
 }
+
+const str = (v: unknown, max = 2000): string | null =>
+  typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
+
+const isoDate = (v: unknown): string | null => {
+  const s = str(v, 40);
+  if (!s) return null;
+  return Number.isNaN(new Date(s).getTime()) ? "__invalid__" : s;
+};
+
+export interface NormalizedConsequentialArgs {
+  ok: boolean;
+  args?: Record<string, unknown>;
+  error?: string;
+}
+
+/**
+ * Tool-specific argument validation for consequential tools. Only the fields
+ * each tool actually consumes are kept — model-supplied extras are dropped.
+ */
+export function validateConsequentialToolArgs(
+  tool: ClaimToolName,
+  raw: Record<string, unknown>,
+): NormalizedConsequentialArgs {
+  switch (tool) {
+    case "initiate_claim_call": {
+      const args: Record<string, unknown> = {};
+      const partyId = str(raw.partyId, 100);
+      if (partyId) args.partyId = partyId;
+      const ivr = str(raw.ivr, 40);
+      if (ivr) args.ivr = ivr;
+      const language = str(raw.language, 20);
+      if (language) args.language = language;
+      return { ok: true, args };
+    }
+    case "send_document_request": {
+      const title = str(raw.title, 300);
+      if (!title) return { ok: false, error: "title is required" };
+      const args: Record<string, unknown> = { title };
+      const partyId = str(raw.partyId, 100);
+      if (partyId) args.partyId = partyId;
+      const description = str(raw.description, 5000);
+      if (description) args.description = description;
+      const documentType = str(raw.documentType, 100);
+      if (documentType) args.documentType = documentType;
+      const dueAt = isoDate(raw.dueAt);
+      if (dueAt === "__invalid__") return { ok: false, error: "dueAt must be a valid date" };
+      if (dueAt) args.dueAt = dueAt;
+      return { ok: true, args };
+    }
+    case "schedule_claim_follow_up": {
+      const args: Record<string, unknown> = {};
+      const partyId = str(raw.partyId, 100);
+      if (partyId) args.partyId = partyId;
+      const title = str(raw.title, 300);
+      if (title) args.title = title;
+      const description = str(raw.description, 2000);
+      if (description) args.description = description;
+      const dueAt = isoDate(raw.dueAt);
+      if (dueAt === "__invalid__") return { ok: false, error: "dueAt must be a valid date" };
+      if (dueAt) args.dueAt = dueAt;
+      return { ok: true, args };
+    }
+    case "coordinate_claim":
+      return { ok: true, args: {} };
+    default:
+      return { ok: false, error: `Tool ${tool} is not a consequential tool` };
+  }
+}
+
+/** Human-readable summary shown on the approval card before execution. */
+export function describeConsequentialAction(
+  tool: ClaimToolName,
+  args: Record<string, unknown>,
+  partyName?: string | null,
+): { title: string; description: string } {
+  const party = partyName ?? "the responsible party";
+  switch (tool) {
+    case "initiate_claim_call":
+      return {
+        title: `Call ${party} about this claim`,
+        description:
+          "Places ONE outbound phone call now through the consent-first Twilio flow. " +
+          "The recipient must consent to transcription before the conversation is recorded. " +
+          "Subject to party communication permission, the allowlisted number and daily/quiet-hour limits.",
+      };
+    case "send_document_request":
+      return {
+        title: `Request document from ${party}`,
+        description:
+          `Creates a document request for "${String(args.title ?? "")}" and generates a secure upload link. ` +
+          "If the party has email or SMS permission, the link may also be delivered to them — " +
+          "the link grants upload access to this request only and expires automatically.",
+      };
+    case "schedule_claim_follow_up":
+      return {
+        title: `Schedule automatic follow-up call with ${party}`,
+        description:
+          "Creates a follow-up action. At the next reminder the system may place ONE automatic call " +
+          "to the responsible party — not a call right now — within call budgets, quiet hours and consent limits.",
+      };
+    case "coordinate_claim":
+      return {
+        title: "Run the claim coordination plan",
+        description:
+          "Executes the coordination plan within configured limits: creates secure upload links for pending " +
+          "document requests and schedules follow-up actions for overdue parties. Bounded per claim per day.",
+      };
+    default:
+      return { title: tool, description: "Execute this action." };
+  }
+}

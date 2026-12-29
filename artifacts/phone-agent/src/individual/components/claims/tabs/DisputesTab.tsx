@@ -84,6 +84,34 @@ function DisputeDetail({ claimId, dispute, onChanged }: { claimId: string; dispu
       {d.insurerReason && <p className="mt-2 text-sm"><b>Insurer reason:</b> {d.insurerReason}</p>}
       {d.policyClause && <p className="mt-1 text-xs text-muted-foreground">Clause: {d.policyClause.title ?? d.policyClause.clauseText?.slice(0, 120)}</p>}
 
+      {(d.deadlineAt || analysis?.deadlineExtraction?.suggestedDeadlineAt || d.deadlineVerificationStatus) && (
+        <div className="mt-2 rounded-lg border border-card-border p-2 text-xs">
+          <p className="font-medium">Appeal deadline</p>
+          {d.deadlineAt && <p>Deadline: <b>{new Date(d.deadlineAt).toLocaleDateString()}</b></p>}
+          {!d.deadlineAt && analysis?.deadlineExtraction?.suggestedDeadlineAt && (
+            <p>Suggested (unverified): <b>{new Date(analysis.deadlineExtraction.suggestedDeadlineAt).toLocaleDateString()}</b></p>
+          )}
+          {analysis?.deadlineExtraction?.quote && (
+            <p className="mt-1 text-muted-foreground">“{analysis.deadlineExtraction.quote}”</p>
+          )}
+          <p className="mt-1 text-muted-foreground">
+            {d.deadlineVerificationStatus === 'source_verified' && `Verified on source page ${d.deadlineSourcePage ?? '?'}`}
+            {d.deadlineVerificationStatus === 'user_confirmed' && `Confirmed by you${d.deadlineConfirmedAt ? ` on ${new Date(d.deadlineConfirmedAt).toLocaleDateString()}` : ''}`}
+            {(d.deadlineVerificationStatus === 'unverified' || !d.deadlineVerificationStatus) && analysis?.deadlineExtraction?.suggestedDeadlineAt && 'Not verified against the source document — confirm to use it.'}
+          </p>
+          {!d.deadlineAt && analysis?.deadlineExtraction?.suggestedDeadlineAt && (
+            <button
+              className={`${button} mt-2`}
+              disabled={busy}
+              onClick={async () => {
+                const res = await call('/deadline/confirm', 'POST', { deadlineAt: analysis.deadlineExtraction.suggestedDeadlineAt });
+                if (res) { void load(); onChanged(); }
+              }}
+            >Confirm deadline</button>
+          )}
+        </div>
+      )}
+
       <div className="mt-2 flex flex-wrap gap-2">
         <button className={button} disabled={busy} onClick={analyze}>{busy && <LoaderCircle className="mr-1 inline h-3 w-3 animate-spin" />}Analyze rejection</button>
         <button className={button} disabled={busy} onClick={generateAppeal}>Generate appeal draft</button>

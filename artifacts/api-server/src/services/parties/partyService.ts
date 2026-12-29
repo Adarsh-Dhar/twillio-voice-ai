@@ -19,6 +19,8 @@ export interface PartyInput {
   phone?: string | null;
   email?: string | null;
   communicationAllowed?: boolean;
+  emailAllowed?: boolean;
+  smsAllowed?: boolean;
   notes?: string | null;
 }
 
@@ -40,6 +42,8 @@ export function parsePartyInput(body: any): { data: PartyInput; error?: string }
       phone: str(body?.phone, 40),
       email: str(body?.email, 200),
       communicationAllowed: body?.communicationAllowed === true,
+      emailAllowed: body?.emailAllowed === true,
+      smsAllowed: body?.smsAllowed === true,
       notes: str(body?.notes, 2000),
     },
   };
@@ -103,6 +107,8 @@ export async function createParty(claimId: string, ownerId: string, input: Party
         phone: input.phone ?? null,
         email: input.email ?? null,
         communicationAllowed: input.communicationAllowed ?? false,
+        emailAllowed: input.emailAllowed ?? false,
+        smsAllowed: input.smsAllowed ?? false,
         notes: input.notes ?? null,
       },
     });
@@ -122,6 +128,8 @@ export async function updateParty(partyId: string, claimId: string, ownerId: str
   if (input.email !== undefined) data.email = input.email;
   if (input.notes !== undefined) data.notes = input.notes;
   if (input.communicationAllowed !== undefined) data.communicationAllowed = input.communicationAllowed;
+  if (input.emailAllowed !== undefined) data.emailAllowed = input.emailAllowed;
+  if (input.smsAllowed !== undefined) data.smsAllowed = input.smsAllowed;
   if (input.role !== undefined && CLAIM_PARTY_ROLES.includes(input.role as ClaimPartyRole)) data.role = input.role;
   if (input.contactId !== undefined) {
     const contactId = await verifyContactOwner(ownerId, input.contactId);

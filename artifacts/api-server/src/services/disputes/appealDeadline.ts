@@ -1,27 +1,42 @@
 /**
  * Validates an AI-extracted appeal deadline before it is stored on a dispute.
- * A candidate is only trusted when it is a sane date AND either its verbatim
- * quote is found in the source text or it sits inside a plausible appeal
- * window. Everything else is recorded as unverified but never written to
- * `deadlineAt`.
+ *
+ * A deadline is AUTHORITATIVE (written to `deadlineAt`) only when its verbatim
+ * quote is found on a page of the selected source document. A plausible but
+ * unverifiable date is returned as `suggestedDeadlineAt` — never as
+ * `deadlineAt` — so the policyholder must confirm it explicitly.
  */
+
+export interface DeadlineSourcePage {
+  documentId: string;
+  pageNumber: number;
+  text: string;
+}
 
 export interface AppealDeadlineCandidate {
   /** ISO-8601 date string extracted by the model. */
   raw: string | null | undefined;
   /** Verbatim quote from the source documents stating the deadline. */
   quote?: string | null;
-  /** The document text the quote must appear in. */
+  /** Legacy: the whole document text the quote must appear in. */
   sourceText?: string | null;
+  /** Page-level source text — preferred over sourceText when provided. */
+  sourcePages?: DeadlineSourcePage[] | null;
   now?: Date;
 }
 
 export interface AppealDeadlineVerdict {
+  /** Authoritative deadline — set ONLY for source-verified dates. */
   deadlineAt: Date | null;
-  /** True when the date may be stored as the dispute deadline. */
+  /** Plausible but unverified date — requires explicit user confirmation. */
+  suggestedDeadlineAt: Date | null;
+  /** True when `deadlineAt` may be stored on the dispute. */
   accepted: boolean;
-  /** True when the supporting quote was found verbatim in the source text. */
+  /** True when the supporting quote was found verbatim on a source page. */
   verified: boolean;
+  sourceDocumentId: string | null;
+  sourcePage: number | null;
+  sourceQuote: string | null;
   reason?: string;
 }
 
@@ -39,41 +54,89 @@ export function quoteFoundInSource(quote: string, sourceText: string): boolean {
   return normalize(sourceText).includes(q);
 }
 
+/** Finds the first source page containing the quote verbatim (normalized). */
+export function findQuotePage(
+  quote: string,
+  pages: DeadlineSourcePage[],
+): DeadlineSourcePage | null {
+  const q = normalize(quote);
+  if (q.length < 10) return null;
+  for (const page of pages) {
+    if (normalize(page.text).includes(q)) return page;
+  }
+  return null;
+}
+
 export function validateAppealDeadline(candidate: AppealDeadlineCandidate): AppealDeadlineVerdict {
   const now = candidate.now ?? new Date();
-  const raw = candidate.raw?.trim();
-  if (!raw) return { deadlineAt: null, accepted: false, verified: false, reason: "no deadline extracted" };
-
-  const deadline = new Date(raw);
-  if (Number.isNaN(deadline.getTime())) {
-    return { deadlineAt: null, accepted: false, verified: false, reason: "unparseable date" };
-  }
-  const delta = deadline.getTime() - now.getTime();
-  if (delta > MAX_FUTURE_MS || delta < -MAX_PAST_MS) {
-    return { deadlineAt: null, accepted: false, verified: false, reason: "date outside plausible appeal window" };
-  }
-
-  const quote = candidate.quote?.trim() ?? "";
-  const sourceText = candidate.sourceText ?? "";
-  const verified = quote.length > 0 && sourceText.length > 0 && quoteFoundInSource(quote, sourceText);
-
-  if (verified) {
-    return { deadlineAt: deadline, accepted: true, verified: true };
-  }
-  // Without a verifiable quote, only accept future dates inside a normal
-  // appeal window — a hallucinated or stale past date must not be stored.
-  if (delta >= 0 && delta <= MAX_UNVERIFIED_FUTURE_MS) {
-    return {
-      deadlineAt: deadline,
-      accepted: true,
-      verified: false,
-      reason: quote ? "quote not found verbatim in source text" : "no supporting quote extracted",
-    };
-  }
-  return {
+  const reject = (reason: string): AppealDeadlineVerdict => ({
     deadlineAt: null,
+    suggestedDeadlineAt: null,
     accepted: false,
     verified: false,
-    reason: delta < 0 ? "past deadline without a verifiable quote" : "date too far in the future",
-  };
+    sourceDocumentId: null,
+    sourcePage: null,
+    sourceQuote: null,
+    reason,
+  });
+
+  const raw = candidate.raw?.trim();
+  if (!raw) return reject("no deadline extracted");
+
+  const deadline = new Date(raw);
+  if (Number.isNaN(deadline.getTime())) return reject("unparseable date");
+  const delta = deadline.getTime() - now.getTime();
+  if (delta > MAX_FUTURE_MS || delta < -MAX_PAST_MS) return reject("date outside plausible appeal window");
+
+  const quote = candidate.quote?.trim() ?? "";
+  const pages = Array.isArray(candidate.sourcePages) ? candidate.sourcePages : null;
+
+  // Page-level verification against the selected source document.
+  if (pages) {
+    const hit = quote ? findQuotePage(quote, pages) : null;
+    if (hit) {
+      return {
+        deadlineAt: deadline,
+        suggestedDeadlineAt: null,
+        accepted: true,
+        verified: true,
+        sourceDocumentId: hit.documentId,
+        sourcePage: hit.pageNumber,
+        sourceQuote: quote,
+      };
+    }
+    // Pages were supplied but the quote is not on any of them — fall through
+    // to suggestion handling below.
+  } else {
+    // Legacy path: whole-text verification (used when page structure is absent).
+    const sourceText = candidate.sourceText ?? "";
+    const verified = quote.length > 0 && sourceText.length > 0 && quoteFoundInSource(quote, sourceText);
+    if (verified) {
+      return {
+        deadlineAt: deadline,
+        suggestedDeadlineAt: null,
+        accepted: true,
+        verified: true,
+        sourceDocumentId: null,
+        sourcePage: null,
+        sourceQuote: quote,
+      };
+    }
+  }
+
+  // Unverified: only a plausible FUTURE date may become a suggestion. A past
+  // or far-future unverified date is dropped entirely.
+  if (delta >= 0 && delta <= MAX_UNVERIFIED_FUTURE_MS) {
+    return {
+      deadlineAt: null,
+      suggestedDeadlineAt: deadline,
+      accepted: false,
+      verified: false,
+      sourceDocumentId: null,
+      sourcePage: null,
+      sourceQuote: quote || null,
+      reason: quote ? "quote not found verbatim on the source document" : "no supporting quote extracted",
+    };
+  }
+  return reject(delta < 0 ? "past deadline without a verifiable quote" : "date too far in the future");
 }

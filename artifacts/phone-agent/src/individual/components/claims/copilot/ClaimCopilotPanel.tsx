@@ -14,6 +14,15 @@ interface Citation {
 }
 interface Message { id: string; role: string; content: string; citations?: Citation[] | null; toolName?: string | null; createdAt: string }
 interface Conversation { id: string; title: string; updatedAt: string; _count?: { messages: number } }
+interface PendingAction {
+  id: string;
+  toolName: string;
+  title: string;
+  description: string;
+  status: string;
+  expiresAt: string;
+  arguments?: Record<string, any>;
+}
 
 const button = 'rounded-full border border-card-border px-3 py-1 text-xs disabled:opacity-50';
 
@@ -71,17 +80,25 @@ export function ClaimCopilotPanel({ claimId, open, onClose, openDocument, onNavi
   const { toast } = useToast();
   const [convos, setConvos] = useState<Conversation[]>([]);
   const [convo, setConvo] = useState<(Conversation & { messages?: Message[] }) | null>(null);
+  const [pendingActions, setPendingActions] = useState<PendingAction[]>([]);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadConvos = () => apiFetch(`${API_BASE_URL}/claims/${claimId}/copilot/conversations`).then((r) => (r.ok ? r.json() : [])).then(setConvos).catch(() => {});
+  const loadPending = (conversationId: string) =>
+    apiFetch(`${API_BASE_URL}/claims/${claimId}/copilot/conversations/${conversationId}/pending-actions?includeDecided=1`)
+      .then((r) => (r.ok ? r.json() : []))
+      .then(setPendingActions)
+      .catch(() => {});
   useEffect(() => { if (open) void loadConvos(); }, [open, claimId]);
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [convo?.messages?.length]);
+  useEffect(() => { if (convo?.id) void loadPending(convo.id); }, [convo?.id]);
 
   const openConvo = async (id: string) => {
     const res = await apiFetch(`${API_BASE_URL}/claims/${claimId}/copilot/conversations/${id}`);
-    if (res.ok) setConvo(await res.json());
+    if (res.ok) { const c = await res.json(); setConvo(c); void loadPending(c.id); }
   };
 
   const newConvo = async () => {
@@ -104,11 +121,39 @@ export function ClaimCopilotPanel({ claimId, open, onClose, openDocument, onNavi
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed');
       const data = await res.json();
       setConvo((c) => c && ({ ...c, messages: [...(c.messages ?? []).slice(0, -1), { ...optimistic, id: data.message.id ?? optimistic.id }, data.message] }));
+      if (Array.isArray(data.pendingActions)) {
+        setPendingActions((prev) => {
+          const ids = new Set(data.pendingActions.map((a: PendingAction) => a.id));
+          return [...prev.filter((a) => !ids.has(a.id)), ...data.pendingActions];
+        });
+      } else {
+        void loadPending(convo.id);
+      }
     } catch (e) {
       toast({ variant: 'destructive', description: e instanceof Error ? e.message : 'Failed' });
       setInput(text);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const decideAction = async (actionId: string, decision: 'approve' | 'reject') => {
+    if (!convo) return;
+    setActionBusy(actionId);
+    try {
+      const res = await apiFetch(
+        `${API_BASE_URL}/claims/${claimId}/copilot/conversations/${convo.id}/pending-actions/${actionId}/${decision}`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed');
+      toast({ description: decision === 'approve' ? 'Action approved and executed.' : 'Action rejected.' });
+      void loadPending(convo.id);
+    } catch (e) {
+      toast({ variant: 'destructive', description: e instanceof Error ? e.message : 'Failed' });
+      void loadPending(convo.id);
+    } finally {
+      setActionBusy(null);
     }
   };
 
@@ -148,6 +193,39 @@ export function ClaimCopilotPanel({ claimId, open, onClose, openDocument, onNavi
               </div>
             ))}
             {busy && <p className="flex items-center gap-1 text-xs text-muted-foreground"><LoaderCircle className="h-3 w-3 animate-spin" /> thinking…</p>}
+            {pendingActions.filter((a) => a.status === 'pending').map((a) => (
+              <div key={a.id} className="rounded-xl border border-amber-400/60 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
+                <p className="text-xs font-semibold uppercase text-amber-700 dark:text-amber-400">Action awaiting approval</p>
+                <p className="mt-1 font-medium">{a.title}</p>
+                <p className="mt-1 whitespace-pre-wrap text-xs text-muted-foreground">{a.description}</p>
+                <p className="mt-1 text-[11px] text-muted-foreground">Expires {new Date(a.expiresAt).toLocaleString()}</p>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    className="rounded-full bg-primary px-3 py-1 text-xs text-primary-foreground disabled:opacity-50"
+                    disabled={actionBusy === a.id}
+                    onClick={() => void decideAction(a.id, 'approve')}
+                  >
+                    {actionBusy === a.id ? 'Working…' : 'Approve'}
+                  </button>
+                  <button
+                    className="rounded-full border border-card-border px-3 py-1 text-xs disabled:opacity-50"
+                    disabled={actionBusy === a.id}
+                    onClick={() => void decideAction(a.id, 'reject')}
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ))}
+            {pendingActions.some((a) => a.status !== 'pending') && (
+              <div className="space-y-1">
+                {pendingActions.filter((a) => a.status !== 'pending').slice(0, 3).map((a) => (
+                  <p key={a.id} className="rounded-lg border border-card-border px-2 py-1 text-xs text-muted-foreground">
+                    {a.title} — <b>{a.status.replace(/_/g, ' ')}</b>
+                  </p>
+                ))}
+              </div>
+            )}
             <div ref={bottomRef} />
           </div>
           <div className="flex gap-2 border-t border-card-border p-2">

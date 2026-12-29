@@ -7,8 +7,9 @@ import { recordClaimEvent } from "../events/claimEvents";
 
 /**
  * Executes the coordination plan automatically, within configured limits.
- * "Send" for a document request means creating its secure upload link — there
- * is no email/SMS channel to external parties, so the link is recorded on the
+ * "Send" for a document request means creating its secure upload link. When
+ * CLAIM_DOCUMENT_DELIVERY_ENABLED=true and the party has authorized email or
+ * SMS, the link is also delivered externally; otherwise it is recorded on the
  * claim timeline for the policyholder to pass along.
  */
 
@@ -110,6 +111,20 @@ export async function executeCoordinationPlan(claimId: string, opts: {
       }
       sharesToday++;
       result.shared.push({ requestId: full.id, title: full.title, partyId: full.partyId, url: shared.url });
+      // Best-effort external delivery on party-authorized channels. Delivery
+      // failures never roll back the share — the link stays valid for manual
+      // sharing and every attempt is recorded as a DocumentRequestDelivery.
+      if (full.partyId) {
+        const { deliverOnPermittedChannels } = await import("./documentRequestDelivery");
+        await deliverOnPermittedChannels({
+          requestId: full.id,
+          claimId,
+          partyId: full.partyId,
+          shareUrl: shared.url,
+          shareId: shared.share.id,
+          ownerId: claim.ownerId,
+        }).catch(() => []);
+      }
       await recordClaimEvent({
         claimId,
         type: "system",

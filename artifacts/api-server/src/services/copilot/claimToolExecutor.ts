@@ -1,5 +1,5 @@
 import { prisma } from "@workspace/db-prisma";
-import { isClaimTool, type ClaimToolName } from "./claimTools";
+import { isClaimTool, CONSEQUENTIAL_TOOLS, type ClaimToolName } from "./claimTools";
 import { proposeClaimAction } from "../actions/actionService";
 import { createAppealDraft } from "../disputes/appealVersioning";
 import { computeSettlement } from "../disputes/settlementCalculator";
@@ -162,16 +162,44 @@ async function searchDocuments(
   };
 }
 
-/** Executes an allowlisted copilot tool. claimId/ownerId scoping is enforced by callers + queries. */
+/**
+ * Executes an allowlisted copilot tool. claimId/ownerId scoping is enforced by callers + queries.
+ * Consequential tools additionally require `execution.pendingActionId` pointing at a
+ * ClaimCopilotPendingAction that was approved by the owner — they can never run directly.
+ */
 export async function executeClaimTool(
   tool: string,
   args: Record<string, unknown>,
   ctx: ClaimContext,
   ownerId: string,
+  execution?: { pendingActionId?: string | null },
 ): Promise<ToolResult> {
   if (!isClaimTool(tool)) return { ok: false, citations: [], error: `Unknown tool: ${tool}` };
   const name = tool as ClaimToolName;
   const claimId = ctx.claim.id;
+
+  if (CONSEQUENTIAL_TOOLS.has(name)) {
+    const pendingActionId = execution?.pendingActionId;
+    const approved = pendingActionId
+      ? await prisma.claimCopilotPendingAction.findFirst({
+          where: {
+            id: pendingActionId,
+            claimId,
+            ownerId,
+            toolName: name,
+            status: { in: ["approved", "executing"] },
+          },
+          select: { id: true },
+        })
+      : null;
+    if (!approved) {
+      return {
+        ok: false,
+        citations: [],
+        error: `Tool ${name} performs a real-world action and requires an approved pending action`,
+      };
+    }
+  }
 
   switch (name) {
     case "get_claim_overview":
@@ -559,6 +587,7 @@ export async function executeClaimTool(
         source: "copilot",
         ivr: typeof args.ivr === "string" ? args.ivr : undefined,
         language: typeof args.language === "string" ? args.language : undefined,
+        idempotencyKey: execution?.pendingActionId ? `copilot-pending:${execution.pendingActionId}` : undefined,
       });
       if (!result.ok) {
         return { ok: true, data: { callPlaced: false, reason: result.reason }, citations: [] };
@@ -617,6 +646,23 @@ export async function executeClaimTool(
           citations: [{ type: "evidence" as const, id: request.id, label: `Request: ${request.title}` }],
         };
       }
+
+      // Attempt external delivery on channels the party explicitly permits.
+      // The raw share token is only placed in the outbound message — never stored.
+      const { deliverOnPermittedChannels } = await import("../coordination/documentRequestDelivery");
+      const deliveries = request.partyId
+        ? await deliverOnPermittedChannels({
+            requestId: request.id,
+            claimId,
+            partyId: request.partyId,
+            shareUrl: shared.url,
+            shareId: shared.share.id,
+            ownerId,
+          })
+        : [];
+      const delivered = deliveries.filter((d) => d.ok);
+      const permitted = deliveries.filter((d) => !d.reason?.includes("not authorized"));
+
       await prisma.claimEvent.create({
         data: {
           claimId,
@@ -631,7 +677,12 @@ export async function executeClaimTool(
           requestId: request.id,
           status: "shared",
           shareUrl: shared.url,
-          note: "Secure upload link created. Send this link to the party — it grants upload access to this request only and expires automatically.",
+          deliveries,
+          note: delivered.length
+            ? `Secure upload link created and sent via ${delivered.map((d) => d.channel).join(" and ")} to the party.`
+            : permitted.length
+              ? "Secure upload link created. Delivery was attempted but did not succeed — share the link manually."
+              : "Secure upload link created, but the party has not authorized email or SMS contact. Share the link manually — it grants upload access to this request only and expires automatically.",
         },
         citations: [{ type: "evidence" as const, id: request.id, label: `Request: ${request.title} (link created)` }],
       };

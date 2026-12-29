@@ -2,7 +2,7 @@ import { prisma } from "@workspace/db-prisma";
 import { logger } from "../../lib/logger";
 import { MAX_REMINDERS, computeNextReminderAt } from "./actionScheduler";
 import { isQuietHours, quietHoursDeferral } from "../quietHours";
-import { placeFollowUpCall } from "./autoCallService";
+import { autoCallsEnabled, enqueueAutoCallAttempt, runAutoCallTick } from "./autoCallService";
 
 const POLL_MS = Number(process.env.CLAIM_REMINDER_POLL_MS ?? 60_000);
 const BATCH = 50;
@@ -30,11 +30,9 @@ interface DueReminderAction {
  * Multiple server instances can execute this safely.
  */
 export async function runReminderTick(now = new Date()): Promise<number> {
-  // Follow-up calls are placed AFTER the reminder transaction commits so a
-  // slow Twilio request never holds row locks. Each action's schedule already
-  // advanced inside the transaction, so a reminder (and its call attempt)
-  // fires at most once per interval across all worker instances.
-  const callCandidates: DueReminderAction[] = [];
+  // Call requests are enqueued as durable ClaimAutoCallAttempt rows INSIDE the
+  // same transaction that advances each reminder — a crash after commit can
+  // never lose a scheduled call. runAutoCallTick (below) processes them.
   try {
     const enqueued = await prisma.$transaction(
       async (tx) => {
@@ -132,7 +130,20 @@ export async function runReminderTick(now = new Date()): Promise<number> {
             },
           });
 
-          if (action.category === "insurer_follow_up") callCandidates.push(action);
+          // Durable call request for this exact reminder occurrence. The
+          // idempotency key binds it to the action and the precise
+          // nextReminderAt that fired, so replays cannot double-dial.
+          if (action.category === "insurer_follow_up" && autoCallsEnabled()) {
+            await enqueueAutoCallAttempt(tx, {
+              claimId: action.claimId,
+              ownerId: action.ownerId,
+              actionId: action.id,
+              partyId: action.responsiblePartyId,
+              source: "auto_reminder",
+              idempotencyKey: `auto-reminder:${action.id}:${action.nextReminderAt.toISOString()}`,
+              now,
+            });
+          }
 
           count++;
         }
@@ -145,23 +156,10 @@ export async function runReminderTick(now = new Date()): Promise<number> {
       }
     );
 
-    for (const action of callCandidates) {
-      try {
-        const result = await placeFollowUpCall({
-          claimId: action.claimId,
-          ownerId: action.ownerId,
-          actionId: action.id,
-          partyId: action.responsiblePartyId,
-          source: "auto_reminder",
-          now,
-        });
-        if (!result.ok) {
-          logger.info({ actionId: action.id, claimId: action.claimId, reason: result.reason }, "auto follow-up call skipped");
-        }
-      } catch (err) {
-        logger.error({ err, actionId: action.id }, "auto follow-up call failed");
-      }
-    }
+    // Process queued call attempts after the reminder transaction commits.
+    await runAutoCallTick(now).catch((err) =>
+      logger.error({ err }, "auto call tick failed"),
+    );
 
     return enqueued;
   } catch (err) {
@@ -178,6 +176,7 @@ export function startClaimReminderWorker(): void {
   if (timer) return;
   timer = setInterval(() => {
     runReminderTick().catch((err) => logger.error({ err }, "claim reminder tick failed"));
+    runAutoCallTick().catch((err) => logger.error({ err }, "auto call tick failed"));
   }, POLL_MS);
   timer.unref();
   logger.info({ pollMs: POLL_MS }, "claim reminder worker started");

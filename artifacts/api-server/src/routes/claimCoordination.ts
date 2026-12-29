@@ -17,6 +17,7 @@ import {
   cancelDocumentRequest,
 } from "../services/coordination/documentRequests";
 import { listShares, revokeShare } from "../services/coordination/secureSharing";
+import { deliverOnPermittedChannels, documentDeliveryEnabled } from "../services/coordination/documentRequestDelivery";
 import { getPartyResponsibilities } from "../services/coordination/partyDirectory";
 import { getCoordinationTimeline } from "../services/coordination/coordinationTimeline";
 import { planCoordination } from "../services/coordination/communicationPlanner";
@@ -113,6 +114,50 @@ router.post("/requests/:id/share", asyncHandler(async (req, res) => {
   }).catch(() => {});
   res.status(201).json({ shareId: result.share.id, url: result.url, token: result.token, expiresAt: result.share.expiresAt });
 }, "Failed to create share link"));
+
+/**
+ * Deliver an existing request's live share link over permitted channels.
+ * Creates a fresh link when none exists so delivery never reuses a revoked one.
+ */
+router.post("/requests/:id/deliver", asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  if (!documentDeliveryEnabled()) {
+    res.status(409).json({ error: "Document delivery is disabled (CLAIM_DOCUMENT_DELIVERY_ENABLED)" }); return;
+  }
+  const request = await prisma.documentRequest.findFirst({
+    where: { id: String(req.params.id), claimId: claim.id },
+    select: { id: true, partyId: true, status: true },
+  });
+  if (!request) { res.status(404).json({ error: "Request not found" }); return; }
+  if (!request.partyId) { res.status(400).json({ error: "Request has no party to deliver to" }); return; }
+  if (request.status === "fulfilled" || request.status === "cancelled") {
+    res.status(409).json({ error: `Request is ${request.status}` }); return;
+  }
+
+  // Raw tokens are only returned at creation time, so delivery always mints a
+  // fresh share and revokes the request's previous live shares — a retried or
+  // re-sent link is never a stale or reused token.
+  const fresh = await shareDocumentRequest({ claimId: claim.id, requestId: request.id });
+  if (!fresh) { res.status(409).json({ error: "Could not create a fresh share link" }); return; }
+  await prisma.externalShare.updateMany({
+    where: {
+      resourceType: "document_request",
+      resourceId: request.id,
+      id: { not: fresh.share.id },
+      revokedAt: null,
+    },
+    data: { revokedAt: new Date() },
+  });
+  const results = await deliverOnPermittedChannels({
+    requestId: request.id,
+    claimId: claim.id,
+    partyId: request.partyId,
+    shareUrl: fresh.url,
+    shareId: fresh.share.id,
+    ownerId: req.userId,
+  });
+  res.json({ results, shareId: fresh.share.id, url: fresh.url, token: fresh.token });
+}, "Failed to deliver document request"));
 
 router.post("/requests/:id/cancel", asyncHandler(async (req, res) => {
   const result = await cancelDocumentRequest(String(req.params.id), res.locals.claim.id);

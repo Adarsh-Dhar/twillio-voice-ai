@@ -9,12 +9,20 @@ const STATUS_STYLE: Record<string, string> = {
   expired: 'text-red-600',
 };
 
+const DELIVERY_STYLE: Record<string, string> = {
+  queued: 'text-muted-foreground',
+  sent: 'text-blue-600',
+  delivered: 'text-green-600',
+  failed: 'text-red-600',
+  unknown: 'text-amber-600',
+};
+
 export function DocumentRequestList({ requests, claimId, onChanged }: { requests: any[]; claimId: string; onChanged: () => void }) {
   const { toast } = useToast();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [shareUrl, setShareUrl] = useState<Record<string, string>>({});
 
-  const act = async (id: string, action: 'share' | 'cancel') => {
+  const act = async (id: string, action: 'share' | 'cancel' | 'deliver') => {
     setBusyId(id);
     try {
       const res = await apiFetch(`${API_BASE_URL}/claims/${claimId}/coordination/requests/${id}/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -24,7 +32,18 @@ export function DocumentRequestList({ requests, claimId, onChanged }: { requests
         const url = `${window.location.origin}/share/${data.token ?? data.shareId}`;
         setShareUrl((m) => ({ ...m, [id]: data.url ?? url }));
       }
-      toast({ description: action === 'share' ? 'Secure link created — copy it now.' : 'Request cancelled.' });
+      if (action === 'deliver') {
+        const results = Array.isArray(data.results) ? data.results : [];
+        const sent = results.filter((r: any) => r.ok).map((r: any) => r.channel);
+        const failed = results.filter((r: any) => !r.ok && !/not authorized/.test(r.reason ?? '')).map((r: any) => `${r.channel}: ${r.reason}`);
+        if (sent.length) {
+          toast({ description: `Link sent via ${sent.join(' and ')}.` });
+        } else {
+          toast({ variant: 'destructive', description: failed[0] ?? 'No permitted delivery channel — share the link manually.' });
+        }
+      } else {
+        toast({ description: action === 'share' ? 'Secure link created — copy it now.' : 'Request cancelled.' });
+      }
       onChanged();
     } catch (e) {
       toast({ variant: 'destructive', description: e instanceof Error ? e.message : 'Failed' });
@@ -47,9 +66,22 @@ export function DocumentRequestList({ requests, claimId, onChanged }: { requests
             </div>
             <span className={`font-semibold uppercase ${STATUS_STYLE[r.status] ?? ''}`}>{r.status}</span>
           </div>
-          {r.status === 'open' && (
+          {(r.deliveries ?? []).length > 0 && (
+            <ul className="mt-1 space-y-0.5">
+              {r.deliveries.slice(0, 4).map((d: any) => (
+                <li key={d.id} className="text-[11px] text-muted-foreground">
+                  {d.channel} via {d.provider}: <span className={`font-medium ${DELIVERY_STYLE[d.status] ?? ''}`}>{d.status.replace(/_/g, ' ')}</span>
+                  {d.recipientMasked && ` → ${d.recipientMasked}`}
+                  {d.sentAt && ` · sent ${new Date(d.sentAt).toLocaleString()}`}
+                  {d.status === 'failed' && d.lastError && ` · ${String(d.lastError).slice(0, 80)}`}
+                </li>
+              ))}
+            </ul>
+          )}
+          {(r.status === 'pending' || r.status === 'shared' || r.status === 'open') && (
             <div className="mt-1.5 flex flex-wrap items-center gap-2">
               <button disabled={busyId === r.id} onClick={() => act(r.id, 'share')} className="rounded-full border border-card-border px-2 py-0.5 text-[11px] disabled:opacity-50">Create secure link</button>
+              <button disabled={busyId === r.id} onClick={() => act(r.id, 'deliver')} className="rounded-full border border-card-border px-2 py-0.5 text-[11px] disabled:opacity-50">Send via email/SMS</button>
               <button disabled={busyId === r.id} onClick={() => act(r.id, 'cancel')} className="rounded-full border border-card-border px-2 py-0.5 text-[11px] disabled:opacity-50">Cancel</button>
             </div>
           )}

@@ -43,7 +43,15 @@ export async function listDocumentRequests(claimId: string) {
     where: { claimId },
     orderBy: [{ status: "asc" }, { createdAt: "desc" }],
     include: {
-      party: { select: { id: true, role: true, name: true, organization: true } },
+      party: { select: { id: true, role: true, name: true, organization: true, email: true, emailAllowed: true, smsAllowed: true } },
+      deliveries: {
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true, channel: true, provider: true, status: true,
+          recipientMasked: true, providerMessageId: true,
+          attempts: true, lastError: true, sentAt: true, deliveredAt: true, createdAt: true,
+        },
+      },
     },
   });
 }

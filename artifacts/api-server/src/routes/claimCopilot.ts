@@ -2,6 +2,12 @@ import { Router, type IRouter } from "express";
 import { prisma } from "@workspace/db-prisma";
 import { asyncHandler } from "../lib/asyncHandler";
 import { answerClaimQuestion } from "../services/copilot/claimCopilot";
+import {
+  approveCopilotPendingAction,
+  listPendingActions,
+  rejectCopilotPendingAction,
+  PendingActionError,
+} from "../services/copilot/copilotPendingActions";
 
 // Mounted at /claims/:claimId/copilot — res.locals.claim is set by the parent router.
 const router: IRouter = Router({ mergeParams: true });
@@ -62,6 +68,7 @@ router.post("/conversations/:conversationId/messages", asyncHandler(async (req, 
   const answer = await answerClaimQuestion({
     ownerId: req.userId!,
     claimId: res.locals.claim.id,
+    conversationId: convo.id,
     userMessage: content,
     history: history.reverse().map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content })),
   });
@@ -80,7 +87,54 @@ router.post("/conversations/:conversationId/messages", asyncHandler(async (req, 
     data: { updatedAt: new Date() },
   });
 
-  res.json({ message: assistantMessage, citations: answer.citations, toolCalls: answer.toolCalls });
+  res.json({ message: assistantMessage, citations: answer.citations, toolCalls: answer.toolCalls, pendingActions: answer.pendingActions ?? [] });
 }, "Failed to answer"));
+
+// ── Pending consequential-action approvals ─────────────────────────────────
+
+router.get("/conversations/:conversationId/pending-actions", asyncHandler(async (req, res) => {
+  const convo = await ownedConversation(res.locals.claim.id, req.userId!, req.params.conversationId);
+  if (!convo) { res.status(404).json({ error: "Conversation not found" }); return; }
+  const includeDecided = req.query.includeDecided === "1" || req.query.includeDecided === "true";
+  res.json(await listPendingActions({
+    ownerId: req.userId!,
+    claimId: res.locals.claim.id,
+    conversationId: convo.id,
+    includeDecided,
+  }));
+}, "Failed to load pending actions"));
+
+router.post("/conversations/:conversationId/pending-actions/:actionId/approve", asyncHandler(async (req, res) => {
+  const convo = await ownedConversation(res.locals.claim.id, req.userId!, req.params.conversationId);
+  if (!convo) { res.status(404).json({ error: "Conversation not found" }); return; }
+  try {
+    const { action, result } = await approveCopilotPendingAction({
+      ownerId: req.userId!,
+      claimId: res.locals.claim.id,
+      conversationId: convo.id,
+      actionId: String(req.params.actionId),
+    });
+    res.json({ action, result: result?.data ?? result?.error ?? null });
+  } catch (err) {
+    if (err instanceof PendingActionError) { res.status(err.status).json({ error: err.message }); return; }
+    throw err;
+  }
+}, "Failed to approve action"));
+
+router.post("/conversations/:conversationId/pending-actions/:actionId/reject", asyncHandler(async (req, res) => {
+  const convo = await ownedConversation(res.locals.claim.id, req.userId!, req.params.conversationId);
+  if (!convo) { res.status(404).json({ error: "Conversation not found" }); return; }
+  try {
+    res.json(await rejectCopilotPendingAction({
+      ownerId: req.userId!,
+      claimId: res.locals.claim.id,
+      conversationId: convo.id,
+      actionId: String(req.params.actionId),
+    }));
+  } catch (err) {
+    if (err instanceof PendingActionError) { res.status(err.status).json({ error: err.message }); return; }
+    throw err;
+  }
+}, "Failed to reject action"));
 
 export default router;

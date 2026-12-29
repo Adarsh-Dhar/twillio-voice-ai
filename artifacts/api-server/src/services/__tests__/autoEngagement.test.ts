@@ -5,6 +5,7 @@ import { executeCoordinationPlan } from "../coordination/coordinationExecutor";
 import { validateAppealDeadline, quoteFoundInSource } from "../disputes/appealDeadline";
 import { buildClaimContext } from "../copilot/claimContext";
 import { executeClaimTool } from "../copilot/claimToolExecutor";
+import { createCopilotPendingAction, approveCopilotPendingAction } from "../copilot/copilotPendingActions";
 
 vi.mock("../twilioCall", async (importActual) => {
   const actual = await importActual<typeof import("../twilioCall")>();
@@ -50,7 +51,7 @@ beforeEach(() => {
     if (!(k in savedEnv)) savedEnv[k] = process.env[k];
   }
   process.env.CLAIM_AUTO_CALLS_IN_TESTS = "true";
-  delete process.env.CLAIM_AUTO_CALLS_ENABLED;
+  process.env.CLAIM_AUTO_CALLS_ENABLED = "true";
   delete process.env.CLAIM_AUTO_CALL_MAX_PER_CLAIM_PER_DAY;
   delete process.env.CLAIM_AUTO_CALL_MAX_PER_ACTION;
   process.env.CLAIM_AUTO_COORDINATION_ENABLED = "true";
@@ -63,7 +64,10 @@ afterAll(async () => {
     else process.env[k] = savedEnv[k];
   }
   await prisma.externalShare.deleteMany({ where: { claimId: { in: created.claims } } });
+  await prisma.documentRequestDelivery.deleteMany({ where: { claimId: { in: created.claims } } });
   await prisma.documentRequest.deleteMany({ where: { claimId: { in: created.claims } } });
+  await prisma.claimAutoCallAttempt.deleteMany({ where: { claimId: { in: created.claims } } });
+  await prisma.claimCopilotPendingAction.deleteMany({ where: { claimId: { in: created.claims } } });
   await prisma.claimAction.deleteMany({ where: { claimId: { in: created.claims } } });
   await prisma.notificationOutbox.deleteMany({ where: { claimId: { in: created.claims } } });
   await prisma.claimParty.deleteMany({ where: { claimId: { in: created.claims } } });
@@ -73,13 +77,19 @@ afterAll(async () => {
 });
 
 describe("auto follow-up calls", () => {
-  it("is disabled under the test env unless explicitly opted in", () => {
+  it("is disabled unless CLAIM_AUTO_CALLS_ENABLED=true, and in tests unless opted in", () => {
+    // Default: disabled even outside tests.
+    delete process.env.CLAIM_AUTO_CALLS_ENABLED;
+    expect(autoCallsEnabled()).toBe(false);
+    process.env.CLAIM_AUTO_CALLS_ENABLED = "true";
+    expect(autoCallsEnabled()).toBe(true);
+    process.env.CLAIM_AUTO_CALLS_ENABLED = "false";
+    expect(autoCallsEnabled()).toBe(false);
+    process.env.CLAIM_AUTO_CALLS_ENABLED = "true";
     process.env.CLAIM_AUTO_CALLS_IN_TESTS = "false";
     expect(autoCallsEnabled()).toBe(false);
     process.env.CLAIM_AUTO_CALLS_IN_TESTS = "true";
     expect(autoCallsEnabled()).toBe(true);
-    process.env.CLAIM_AUTO_CALLS_ENABLED = "false";
-    expect(autoCallsEnabled()).toBe(false);
   });
 
   it("places a consent-first call and records it on the claim timeline", async () => {
@@ -162,14 +172,26 @@ describe("coordination executor", () => {
 });
 
 describe("copilot consequential tools", () => {
+  async function approveViaPendingAction(owner: { id: string }, claim: { id: string }, tool: string, args: Record<string, unknown>) {
+    const convo = await prisma.claimCopilotConversation.create({
+      data: { ownerId: owner.id, claimId: claim.id, title: "test" },
+    });
+    const pending = await createCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo.id, toolName: tool, arguments: args,
+    });
+    expect(pending.status).toBe("pending");
+    return approveCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo.id, actionId: pending.id,
+    });
+  }
+
   it("send_document_request creates the request and a secure link", async () => {
     const { owner, claim, partyId } = await fixture();
-    const ctx = await buildClaimContext(owner.id, claim.id);
-    const res = await executeClaimTool("send_document_request", {
+    const { result } = await approveViaPendingAction(owner, claim, "send_document_request", {
       title: "Itemized hospital bill", partyId, documentType: "bill",
-    }, ctx!, owner.id);
-    expect(res.ok).toBe(true);
-    const data = res.data as { requestId: string; status: string; shareUrl: string };
+    });
+    expect(result?.ok).toBe(true);
+    const data = result?.data as { requestId: string; status: string; shareUrl: string };
     expect(data.status).toBe("shared");
     expect(data.shareUrl).toMatch(/^\/share\//);
     const request = await prisma.documentRequest.findUnique({ where: { id: data.requestId } });
@@ -179,10 +201,9 @@ describe("copilot consequential tools", () => {
 
   it("schedule_claim_follow_up creates an active insurer_follow_up action", async () => {
     const { owner, claim, partyId } = await fixture();
-    const ctx = await buildClaimContext(owner.id, claim.id);
-    const res = await executeClaimTool("schedule_claim_follow_up", { partyId }, ctx!, owner.id);
-    expect(res.ok).toBe(true);
-    const data = res.data as { actionId: string; status: string; created: boolean };
+    const { result } = await approveViaPendingAction(owner, claim, "schedule_claim_follow_up", { partyId });
+    expect(result?.ok).toBe(true);
+    const data = result?.data as { actionId: string; status: string; created: boolean };
     expect(data.created).toBe(true);
     const action = await prisma.claimAction.findUnique({ where: { id: data.actionId } });
     expect(action?.category).toBe("insurer_follow_up");
@@ -193,10 +214,9 @@ describe("copilot consequential tools", () => {
 
   it("initiate_claim_call places a call through the guarded path", async () => {
     const { owner, claim, partyId } = await fixture();
-    const ctx = await buildClaimContext(owner.id, claim.id);
-    const res = await executeClaimTool("initiate_claim_call", { partyId }, ctx!, owner.id);
-    expect(res.ok).toBe(true);
-    const data = res.data as { callPlaced: boolean; callSid?: string; reason?: string };
+    const { result } = await approveViaPendingAction(owner, claim, "initiate_claim_call", { partyId });
+    expect(result?.ok).toBe(true);
+    const data = result?.data as { callPlaced: boolean; callSid?: string; reason?: string };
     expect(data.callPlaced).toBe(true);
     expect(data.callSid).toMatch(/^CA_test_/);
     const event = await prisma.claimEvent.findFirst({
@@ -209,10 +229,9 @@ describe("copilot consequential tools", () => {
   it("initiate_claim_call reports a reason when the party does not allow contact", async () => {
     const { owner, claim, partyId } = await fixture();
     await prisma.claimParty.update({ where: { id: partyId! }, data: { communicationAllowed: false } });
-    const ctx = await buildClaimContext(owner.id, claim.id);
-    const res = await executeClaimTool("initiate_claim_call", { partyId }, ctx!, owner.id);
-    expect(res.ok).toBe(true);
-    const data = res.data as { callPlaced: boolean; reason?: string };
+    const { result } = await approveViaPendingAction(owner, claim, "initiate_claim_call", { partyId });
+    expect(result?.ok).toBe(true);
+    const data = result?.data as { callPlaced: boolean; reason?: string };
     expect(data.callPlaced).toBe(false);
     expect(data.reason).toBeTruthy();
   });
@@ -222,10 +241,9 @@ describe("copilot consequential tools", () => {
     await prisma.documentRequest.create({
       data: { claimId: claim.id, partyId, title: "Discharge summary", status: "pending" },
     });
-    const ctx = await buildClaimContext(owner.id, claim.id);
-    const res = await executeClaimTool("coordinate_claim", {}, ctx!, owner.id);
-    expect(res.ok).toBe(true);
-    const data = res.data as { shared: unknown[]; followUpsScheduled: unknown[] };
+    const { result } = await approveViaPendingAction(owner, claim, "coordinate_claim", {});
+    expect(result?.ok).toBe(true);
+    const data = result?.data as { shared: unknown[]; followUpsScheduled: unknown[] };
     expect(data.shared.length).toBeGreaterThan(0);
   });
 });
@@ -261,9 +279,11 @@ describe("appeal deadline validation", () => {
     expect(v.reason).toMatch(/past deadline/);
   });
 
-  it("accepts a future deadline without a quote but marks it unverified", () => {
+  it("returns an unverified future deadline as a suggestion, never deadlineAt", () => {
     const v = validateAppealDeadline({ raw: "2026-03-15", now });
-    expect(v.accepted).toBe(true);
+    expect(v.accepted).toBe(false);
     expect(v.verified).toBe(false);
+    expect(v.deadlineAt).toBeNull();
+    expect(v.suggestedDeadlineAt?.toISOString().slice(0, 10)).toBe("2026-03-15");
   });
 });
