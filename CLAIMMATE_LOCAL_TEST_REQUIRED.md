@@ -2,6 +2,104 @@
 
 Code-only work stops here. Everything below needs your machine, credentials or a phone.
 
+## Verified staging-readiness run (Mac, 2026-12-29 — final verification pass)
+
+All commands run from the repo root on this machine. Nothing below is
+estimated — every result was executed.
+
+| Check | Result |
+|---|---|
+| `pnpm install --frozen-lockfile` | passed — lockfile up to date, 7 workspace projects |
+| `pnpm run db:generate` | passed — Prisma Client 6.19.3 |
+| `pnpm exec prisma validate --schema prisma/schema.prisma` | passed — schema valid |
+| `pnpm run typecheck` | passed — strict `tsc --build` libs + `tsc --noEmit` api-server & phone-agent, zero errors |
+| `pnpm run build` | passed — api-server esbuild bundle (6.9 MB) + phone-agent Vite build (1768 modules) |
+| `pnpm --filter @workspace/api-server test` | **449 passed / 0 failed / 0 skipped — 72 test files, ~20s** |
+| Test DB isolation | confirmed — `vitest.setup.ts` throws unless `TEST_DATABASE_URL` is set and the DB name ends in `_test`, then overrides `DATABASE_URL`. Suite was run twice: once on the existing `phone_agent_test`, once after **rebuilding that DB purely from `prisma migrate deploy`** (43 migrations). Both runs: 449/449. |
+| `prisma migrate deploy` on disposable DB | **failed before fix, passes after** — see below |
+| `prisma migrate diff` (migrated DB vs schema) | only diff: cosmetic index-name truncation (`PolicyDependency_..._depe` → `..._dependentCl_key`, Postgres 63-byte identifier limit). No structural drift. |
+
+### Failure found and fixed: migration ordering
+
+`prisma migrate deploy` on a **fresh** database failed at
+`20261228000000_phase1_security_governance` with `relation
+"CostBenchmarkDataset" does not exist`. Root cause: that migration ALTERs
+`CostBenchmarkDataset` and `ExternalShare`, but both tables are only created
+by the later-sorting `20261229_enterprise_phases_4_8`. On databases where the
+tables already existed (dev, via earlier `db push`) it appeared to work.
+
+Fix (no test weakened, no functionality removed):
+
+- `prisma/migrations/20261228000000_phase1_security_governance/migration.sql`
+  rewritten to no-op via `information_schema` guards + `IF NOT EXISTS` when the
+  tables do not exist yet.
+- New `prisma/migrations/20261231000001_phase1_security_governance_catchup/migration.sql`
+  applies the same columns/indexes unconditionally-idempotent after the tables
+  exist, so fresh deploys converge to the same schema.
+- `migrate deploy` verified on: fresh disposable DB (43 migrations clean),
+  dev DB (`phone_agent`, catchup applied as no-op), rebuilt test DB
+  (`phone_agent_test`, full suite re-run green).
+
+### Files changed this pass
+
+- `prisma/migrations/20261228000000_phase1_security_governance/migration.sql` (guarded)
+- `prisma/migrations/20261231000001_phase1_security_governance_catchup/migration.sql` (new)
+- `README.md` (test-DB container name drift: `postgres-test` → `postgres`)
+- `STAGING.md` (new — staging env, secrets inventory, migration/startup/health/deploy/rollback, integration readiness)
+- `CLAIMMATE_LOCAL_TEST_REQUIRED.md` (this report)
+
+### Phase 3 — browser testing: BLOCKED, documented
+
+No Playwright/Puppeteer/Cypress dependency or e2e harness exists anywhere in
+the workspace (`package.json` files and `pnpm-lock.yaml` checked). The
+assignment says not to introduce a large new testing framework, and end-to-end
+browser flows additionally require a running API + frontend + Google OAuth
+sign-in + seeded claim data. Per instructions, the precise blocker: **no
+browser-test infrastructure and no test-auth path exist in the repo**. The
+three claim journeys (reimbursement, cashless, rejected/dispute) are covered
+at the API/workflow level by the passing suite
+(`rejectionBranch`, `preauthOutcome`, `workflowEventOrdering`,
+`cashlessWorkflowEvents`, `settlementDispute`, `claimEvidenceWorkflowAtomicity`,
+`externalSharing`, `externalDocumentUpload` tests), but the rendered UI has
+not been exercised end-to-end. Manual acceptance of the three scenarios on a
+staging deployment is still required.
+
+### Phase 5 — integration readiness (see STAGING.md §7)
+
+- Gemini: `GEMINI_API_KEY`, `GEMINI_LIVE_MODEL` (+ optional `GEMINI_TEXT_*`).
+- Twilio: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`,
+  `PUBLIC_BASE_URL`, `TWILIO_ALLOWED_NUMBERS`, `TWILIO_OWNER_NUMBER`.
+  Webhooks: `POST /api/twilio/consent`, `POST /api/twilio/status`,
+  `WSS /media/twilio` — all HMAC-signature verified.
+- Insurer adapters: `manual` and `voice` are honest partial adapters;
+  `api` needs partner `baseUrl`+credentials+`INSURER_API_ALLOWED_HOSTS`;
+  `edi`/`sftp` are placeholders returning `supported:false` — **not**
+  functional integrations.
+- `PUBLIC_WS_URL` is declared in `render.yaml` but is not read by any source
+  file — dead config, harmless.
+
+### Phase 6 — security review (spot-check, not certification)
+
+Verified in source: JWT required at startup (no default secret); Google OAuth
+state cookie + httpOnly/secure/sameSite flags; all `/admin/*` routes behind
+`requirePlatformAdmin` env allowlist (no self-grant path); Twilio webhook
+HMAC-SHA1 signature validation with `timingSafeEqual`; API adapter SSRF guards
+(https-only, host allowlist, no redirects, response size cap); multer 5 MB cap
++ extension/MIME allowlist, files stored as DB `Bytes` (no path traversal);
+claim ownership isolation and workflow authorization covered by dedicated
+tests; `TEST_MODE` boot guard refuses production. No demonstrable source-level
+vulnerability found in this pass; this is not a formal security audit.
+
+### Still required from you (human tasks)
+
+1. Provision staging DB + secrets, set `PLATFORM_ADMIN_ACCOUNT_IDS`.
+2. Manual acceptance of the 3 claim journeys on staging UI.
+3. Gemini + Twilio credentials and one supervised test call.
+4. First real insurer/TPA partner (docs, sandbox, credentials) before any
+   provider adapter work.
+5. Privacy/regulatory decisions and pilot approval — code verification is not
+   a compliance certification.
+
 ## Latest run (Mac, 2026-12-28 — workflow/sync/readiness/integration fixes)
 
 | Check | Result |

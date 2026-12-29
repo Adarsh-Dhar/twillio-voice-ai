@@ -98,13 +98,13 @@ Key invariants:
 
 Tests run against a real PostgreSQL database. All commands from the **repo root** unless noted.
 
-1. Start the test database: `docker-compose up -d postgres-test`
+1. Start the database: `docker-compose up -d postgres` (container `phone-agent-postgres`, port 5435)
 2. Point at it (the name must end in `_test`):
    `export TEST_DATABASE_URL="postgresql://phoneagent:phoneagent_password@localhost:5435/phone_agent_test"`
 3. Apply migrations to the test DB (the `prisma/` folder is at the repo root):
    `DATABASE_URL="$TEST_DATABASE_URL" npx prisma migrate deploy`
 4. Check that the new schema landed:
-   `docker exec phone-agent-postgres-test psql -U phoneagent -d phone_agent_test -c '\d "PushSubscription"' -c '\d "Call"'`
+   `docker exec phone-agent-postgres psql -U phoneagent -d phone_agent_test -c '\d "PushSubscription"' -c '\d "Call"'`
    (Call must show outcome, outcomeSummary, confirmedAt, confirmationRef.)
 5. Run: `pnpm --filter @workspace/api-server test` and `pnpm typecheck`
 
