@@ -44,15 +44,13 @@ interface ClaimFactView {
   key: string;
   value: string;
   verified: boolean;
+  fileId: string | null;
+  sourcePage: number | null;
+  sourceQuote: string | null;
 }
 
-function claimFactText(facts: ClaimFactView[], claim: { claimType: string | null; claimAmount: string | null; policyholder: string | null }): string {
-  return [
-    ...facts.map((f) => `${f.key} ${f.value}`),
-    claim.claimType ?? "",
-    claim.claimAmount ?? "",
-    claim.policyholder ?? "",
-  ].join(" ");
+function claimFactText(facts: ClaimFactView[]): string {
+  return facts.map((f) => `${f.key} ${f.value}`).join(" ");
 }
 
 function toNumber(v: unknown): number | null {
@@ -66,11 +64,24 @@ function toNumber(v: unknown): number | null {
 
 /** Find a date-ish fact value (admission/discharge/service date). */
 function findClaimDate(facts: ClaimFactView[]): Date | null {
-  const dateKeys = /date|admission|discharge|service|treatment|hospitali[sz]/i;
+  const dateKeys = /admission|discharge|treatment|service|hospitali[sz]/i;
   for (const f of facts) {
-    if (!dateKeys.test(f.key)) continue;
+    if (!f.verified || !dateKeys.test(f.key)) continue;
     const d = new Date(f.value);
     if (!Number.isNaN(d.getTime())) return d;
+  }
+  return null;
+}
+
+function hasUsableSource(f: ClaimFactView): boolean {
+  return !!f.fileId && f.sourcePage != null && !!f.sourceQuote?.trim();
+}
+
+function verifiedFinancialAmount(facts: ClaimFactView[]): number | null {
+  for (const f of facts) {
+    if (!f.verified || !/amount|claimed|bill|total/i.test(f.key) || !hasUsableSource(f)) continue;
+    const amount = toNumber(f.value);
+    if (amount != null) return amount;
   }
   return null;
 }
@@ -104,7 +115,17 @@ export async function evaluateClaimCoverage(opts: {
     where: { id: opts.claimId },
     include: {
       policy: true,
-      extractedFacts: { select: { factKey: true, normalizedValue: true, value: true, verificationStatus: true } },
+      extractedFacts: {
+        select: {
+          factKey: true,
+          normalizedValue: true,
+          value: true,
+          verificationStatus: true,
+          fileId: true,
+          sourcePage: true,
+          sourceQuote: true,
+        },
+      },
     },
   });
   if (!claim?.policyId) return null;
@@ -133,11 +154,15 @@ export async function evaluateClaimCoverage(opts: {
     key: f.factKey,
     value: f.normalizedValue ?? (typeof f.value === "string" ? f.value : JSON.stringify(f.value) ?? ""),
     verified: f.verificationStatus === "verified",
+    fileId: f.fileId,
+    sourcePage: f.sourcePage,
+    sourceQuote: f.sourceQuote,
   }));
-  const factText = claimFactText(facts, claim);
+  const verifiedFacts = facts.filter((f) => f.verified);
+  const factText = claimFactText(verifiedFacts);
   const factKeywords = keywords(factText);
-  const claimAmount = toNumber(claim.claimAmount) ?? facts.map((f) => /amount|claimed|bill|total/i.test(f.key) ? toNumber(f.value) : null).find((n) => n != null) ?? null;
-  const claimDate = findClaimDate(facts);
+  const claimAmount = verifiedFinancialAmount(verifiedFacts);
+  const claimDate = findClaimDate(verifiedFacts);
   const policyStart = claim.policy?.effectiveFrom ?? version.effectiveFrom ?? null;
 
   const evaluations: RuleEvaluation[] = [];
@@ -148,6 +173,25 @@ export async function evaluateClaimCoverage(opts: {
   let limitChecks = 0;
 
   for (const rule of rules) {
+    const ruleSource = sourceOf(rule);
+    if (rule.verificationStatus !== "verified") {
+      const status = rule.verificationStatus || "unverified";
+      const detail = status === "ocr_matched"
+        ? "OCR-matched policy provision — the original policy provision needs human verification before it can determine coverage."
+        : `Policy provision verification status is ${status}; the original policy provision needs verification before it can determine coverage.`;
+      evaluations.push({
+        ruleId: rule.id,
+        ruleType: rule.ruleType,
+        outcome: rule.outcome,
+        result: "requires_review",
+        detail,
+        verificationStatus: status,
+      });
+      needsReview++;
+      if (ruleSource.quote) sources.push(ruleSource);
+      continue;
+    }
+
     const ruleText = `${rule.applicability ?? ""} ${rule.ruleType} ${JSON.stringify(rule.condition ?? "")}`;
     const ruleKeywords = keywords(ruleText);
     const score = overlap(ruleKeywords, factKeywords);
@@ -247,14 +291,17 @@ export async function evaluateClaimCoverage(opts: {
       detail,
       verificationStatus: rule.verificationStatus,
     });
-    const src = sourceOf(rule);
-    if (src.quote) sources.push(src);
+    if (ruleSource.quote) sources.push(ruleSource);
   }
 
   // Aggregate deterministically.
+  const hasVerifiedFacts = verifiedFacts.length > 0;
   let assessment: CoverageEvaluationResult["assessment"];
   let confidence: number;
-  if (excludedHits > 0) {
+  if (!hasVerifiedFacts) {
+    assessment = "requires_review";
+    confidence = 0.3;
+  } else if (excludedHits > 0) {
     assessment = "excluded";
     confidence = Math.min(0.95, 0.6 + excludedHits * 0.1);
   } else if (needsReview > evaluations.length * 0.5) {
@@ -268,7 +315,7 @@ export async function evaluateClaimCoverage(opts: {
     confidence = 0.3;
   }
 
-  const verifiedRules = rules.filter((r) => r.verificationStatus === "verified" || r.verificationStatus === "ocr_matched").length;
+  const verifiedRules = rules.filter((r) => r.verificationStatus === "verified").length;
   const coverageConfidence = rules.length ? verifiedRules / rules.length : 0;
   confidence = Math.round(confidence * (0.5 + coverageConfidence * 0.5) * 100) / 100;
 
@@ -280,7 +327,9 @@ export async function evaluateClaimCoverage(opts: {
         : assessment === "potentially_covered"
           ? "Coverage provisions match, but some conditions need manual confirmation."
           : assessment === "requires_review"
-            ? "Too many policy conditions could not be evaluated deterministically; human review required."
+            ? hasVerifiedFacts
+              ? "Too many policy conditions could not be evaluated deterministically; human review required."
+              : "No verified claim facts are available to support a coverage decision; human review required."
             : "No coverage rules could be matched to the claim facts.";
 
   return { assessment, confidence, rulesEvaluated: evaluations, explanation, sources: sources.slice(0, 20) };

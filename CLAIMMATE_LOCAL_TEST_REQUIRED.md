@@ -14,8 +14,9 @@ estimated — every result was executed.
 | `pnpm exec prisma validate --schema prisma/schema.prisma` | passed — schema valid |
 | `pnpm run typecheck` | passed — strict `tsc --build` libs + `tsc --noEmit` api-server & phone-agent, zero errors |
 | `pnpm run build` | passed — api-server esbuild bundle (6.9 MB) + phone-agent Vite build (1768 modules) |
-| `pnpm --filter @workspace/api-server test` | **449 passed / 0 failed / 0 skipped — 72 test files, ~20s** |
-| Test DB isolation | confirmed — `vitest.setup.ts` throws unless `TEST_DATABASE_URL` is set and the DB name ends in `_test`, then overrides `DATABASE_URL`. Suite was run twice: once on the existing `phone_agent_test`, once after **rebuilding that DB purely from `prisma migrate deploy`** (43 migrations). Both runs: 449/449. |
+| `pnpm --filter @workspace/api-server test` | **459 passed / 0 failed / 0 skipped — 72 test files, ~19s** |
+| Test DB isolation | confirmed — `vitest.setup.ts` throws unless `TEST_DATABASE_URL` is set and the DB name ends in `_test`, then overrides `DATABASE_URL`. Latest suite ran against `phone_agent_test` after `prisma migrate deploy` applied 9 pending migrations. |
+| `DATABASE_URL="$TEST_DATABASE_URL" pnpm exec prisma migrate deploy` | passed — applied 9 pending migrations to `phone_agent_test` before the green suite run |
 | `prisma migrate deploy` on disposable DB | **failed before fix, passes after** — see below |
 | `prisma migrate diff` (migrated DB vs schema) | only diff: cosmetic index-name truncation (`PolicyDependency_..._depe` → `..._dependentCl_key`, Postgres 63-byte identifier limit). No structural drift. |
 
@@ -44,6 +45,8 @@ Fix (no test weakened, no functionality removed):
 
 - `prisma/migrations/20261228000000_phase1_security_governance/migration.sql` (guarded)
 - `prisma/migrations/20261231000001_phase1_security_governance_catchup/migration.sql` (new)
+- `artifacts/api-server/src/services/policies/coverageEvaluation.ts` (verified-fact/rule gating)
+- `artifacts/api-server/src/services/__tests__/coverageEvaluation.test.ts` (verification regression tests)
 - `README.md` (test-DB container name drift: `postgres-test` → `postgres`)
 - `STAGING.md` (new — staging env, secrets inventory, migration/startup/health/deploy/rollback, integration readiness)
 - `CLAIMMATE_LOCAL_TEST_REQUIRED.md` (this report)

@@ -23,6 +23,36 @@ function baseClaim(facts: any[] = []) {
 
 const VERSION = { id: "v1", versionNumber: 1, versionStatus: "current", effectiveFrom: null, effectiveTo: null, policyId: "pol-1" };
 
+function fact(overrides: Record<string, unknown> = {}) {
+  return {
+    factKey: "diagnosis",
+    value: "hospitalization expenses",
+    normalizedValue: "hospitalization expenses",
+    verificationStatus: "verified",
+    fileId: "file-1",
+    sourcePage: 1,
+    sourceQuote: "verified source quote",
+    ...overrides,
+  };
+}
+
+function rule(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "r1",
+    ruleType: "coverage",
+    outcome: "covered",
+    applicability: "Hospitalization expenses",
+    condition: null,
+    amountLimit: null,
+    percentageLimit: null,
+    currency: "INR",
+    verificationStatus: "verified",
+    sourceReferences: [],
+    clause: null,
+    ...overrides,
+  };
+}
+
 describe("deterministic coverage evaluation", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -89,5 +119,179 @@ describe("deterministic coverage evaluation", () => {
     ]);
     const res = await evaluateClaimCoverage({ claimId: "c1" });
     expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+  });
+
+  it("an unverified exclusion cannot produce an excluded assessment", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact({ factKey: "diagnosis", normalizedValue: "cosmetic surgery", value: "cosmetic surgery" }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "exclusion",
+        outcome: "excluded",
+        applicability: "Cosmetic surgery",
+        verificationStatus: "unverified",
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.rulesEvaluated[0].detail).toMatch(/needs verification/i);
+    expect(res?.assessment).toBe("requires_review");
+  });
+
+  it("an unverified coverage rule cannot produce a covered assessment", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([fact()]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({ verificationStatus: "needs_review" }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.assessment).toBe("requires_review");
+  });
+
+  it("an unverified diagnosis cannot establish a coverage match", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact({ verificationStatus: "unverified" }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([rule()]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("not_matched");
+    expect(res?.assessment).toBe("requires_review");
+  });
+
+  it("claim metadata alone cannot establish a coverage match", async () => {
+    claim.findUnique.mockResolvedValue({
+      ...baseClaim([]),
+      claimType: "hospitalization expenses",
+      policyholder: "Hospitalization expenses",
+    });
+    coverageRule.findMany.mockResolvedValue([rule()]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("not_matched");
+    expect(res?.assessment).toBe("requires_review");
+  });
+
+  it("a verified diagnosis with a verified coverage rule can match", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([fact()]));
+    coverageRule.findMany.mockResolvedValue([rule()]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("matched");
+    expect(res?.assessment).toBe("covered");
+  });
+
+  it("an unverified admission date cannot satisfy a waiting period", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "admission_date",
+        value: "2026-06-01",
+        normalizedValue: "2026-06-01",
+        verificationStatus: "unverified",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "waiting_period",
+        outcome: "subject_to_waiting_period",
+        applicability: "Initial waiting period",
+        condition: { waitingPeriodDays: 30, appliesTo: "all" },
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.assessment).toBe("requires_review");
+  });
+
+  it("an unverified financial amount cannot trigger an authoritative limit result", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "claim_amount",
+        value: "100000",
+        normalizedValue: "100000",
+        verificationStatus: "unverified",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "sub_limit",
+        outcome: "limit_applies",
+        applicability: "Room rent sub-limit",
+        amountLimit: 50000,
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.assessment).toBe("requires_review");
+  });
+
+  it("a verified sourced financial amount can trigger a limit result", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "claim_amount",
+        value: "100000",
+        normalizedValue: "100000",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "sub_limit",
+        outcome: "limit_applies",
+        applicability: "Room rent sub-limit",
+        amountLimit: 50000,
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("limit_applies");
+  });
+
+  it("a verified financial amount without source information cannot trigger a limit result", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "claim_amount",
+        value: "100000",
+        normalizedValue: "100000",
+        sourcePage: null,
+        sourceQuote: null,
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "sub_limit",
+        outcome: "limit_applies",
+        applicability: "Room rent sub-limit",
+        amountLimit: 50000,
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+  });
+
+  it("an OCR-matched rule requires explicit verification rather than authoritative matching", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([fact()]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({ verificationStatus: "ocr_matched" }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.rulesEvaluated[0].detail).toMatch(/OCR|human verification/i);
+    expect(res?.assessment).toBe("requires_review");
   });
 });
