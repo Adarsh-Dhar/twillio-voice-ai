@@ -14,6 +14,8 @@ import { analyzeRejection } from "../services/disputes/rejectionAnalyzer";
 import { canTransition } from "../services/workflows/workflowTransitions";
 import { enqueueWorkflowEvent } from "../services/workflows/workflowEventService";
 import { parseSettlementItems } from "../services/disputes/settlementExtractor";
+import { validateAppealDeadline } from "../services/disputes/appealDeadline";
+import { proposeClaimAction } from "../services/actions/actionService";
 import { generateAppealDraft } from "../services/disputes/appealGenerator";
 import { createAppealDraft, listAppealDrafts, getAppealDraft, updateAppealDraft } from "../services/disputes/appealVersioning";
 
@@ -114,19 +116,69 @@ router.post("/:disputeId/analyze", asyncHandler(async (req, res) => {
       rejectionReason: dispute.insurerReason ?? analysis.rejectionReason ?? null,
       documentsText,
     });
+
+    // Auto-extract the appeal deadline. A user-supplied deadlineAt always wins;
+    // an extracted one is only stored after validation against the source text.
+    const verdict = validateAppealDeadline({
+      raw: result.appealDeadline ?? null,
+      quote: result.appealDeadlineQuote ?? null,
+      sourceText: documentsText,
+    });
+    const analysisPayload = {
+      ...(result as object),
+      ...(result.appealDeadline || result.appealDeadlineQuote
+        ? {
+            deadlineExtraction: {
+              raw: result.appealDeadline ?? null,
+              quote: result.appealDeadlineQuote ?? null,
+              accepted: verdict.accepted,
+              verified: verdict.verified,
+              reason: verdict.reason ?? null,
+              extractedAt: new Date().toISOString(),
+            },
+          }
+        : {}),
+    };
+
+    const autoDeadline = !dispute.deadlineAt && verdict.deadlineAt ? verdict.deadlineAt : null;
     await prisma.claimDispute.update({
       where: { id: dispute.id },
       data: {
         status: "open",
         insurerReason: dispute.insurerReason ?? result.reason ?? null,
-        analysis: result as object,
+        analysis: analysisPayload as object,
         analysisUpdatedAt: new Date(),
+        ...(autoDeadline ? { deadlineAt: autoDeadline } : {}),
       },
     });
+    if (autoDeadline) {
+      await proposeClaimAction({
+        claimId: claim.id,
+        title: `Appeal deadline: ${autoDeadline.toISOString().slice(0, 10)}`,
+        description: verdict.verified
+          ? "Appeal/representation deadline extracted from the rejection documents and verified against the source text."
+          : "Appeal/representation deadline extracted from the rejection documents (quote could not be verified verbatim).",
+        category: "deadline",
+        dueAt: autoDeadline,
+        requiresApproval: false,
+        sourceType: "system",
+        sourceId: `appeal-deadline:${dispute.id}`,
+        dedupeKey: `appeal-deadline:${dispute.id}`,
+        actorId: req.userId,
+      });
+      await prisma.claimEvent.create({
+        data: {
+          claimId: claim.id,
+          type: "system",
+          summary: `Appeal deadline detected: ${autoDeadline.toISOString().slice(0, 10)}`,
+          data: { source: "ai_deadline_extraction", disputeId: dispute.id, verified: verdict.verified },
+        },
+      });
+    }
     await prisma.claimEvent.create({
       data: { claimId: claim.id, type: "analysis", summary: "Dispute analysed", data: { source: "ai", disputeId: dispute.id } },
     });
-    res.json(result);
+    res.json({ ...result, deadlineExtraction: (analysisPayload as { deadlineExtraction?: unknown }).deadlineExtraction ?? null });
   } catch (err) {
     await prisma.claimDispute.update({ where: { id: dispute.id }, data: { status: "open" } });
     throw err;

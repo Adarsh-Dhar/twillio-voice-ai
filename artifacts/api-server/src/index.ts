@@ -11,6 +11,7 @@ import { startClaimReminderWorker, stopClaimReminderWorker } from "./services/ac
 import { startOutboxWorker, stopOutboxWorker } from "./services/notifications/outboxWorker";
 import { startWorkflowEventWorker, stopWorkflowEventWorker } from "./services/workflows/workflowEventWorker";
 import { startSLAWorker, stopSLAWorker } from "./services/workflows/slaWorker";
+import { startCoordinationWorker, stopCoordinationWorker } from "./services/coordination/coordinationWorker";
 import type { Server } from "http";
 
 // ---------------------------------------------------------------------------
@@ -62,6 +63,7 @@ startClaimReminderWorker();
 startOutboxWorker();
 startWorkflowEventWorker();
 startSLAWorker();
+startCoordinationWorker();
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
@@ -69,6 +71,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     stopOutboxWorker();
     stopWorkflowEventWorker();
     stopSLAWorker();
+    stopCoordinationWorker();
     server.close(() => process.exit(0));
   });
 }

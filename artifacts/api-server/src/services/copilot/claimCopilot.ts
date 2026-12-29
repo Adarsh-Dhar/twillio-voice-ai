@@ -28,11 +28,19 @@ Tool argument hints:
 - assess_claim_readiness: {} (latest assessment) or {"run": true} (re-evaluate now)
 - compare_policy_versions: {"a": "version id", "b": "version id"}
 - get_insurer_capabilities / get_party_information / get_workflow_status / get_escalation_recommendations: {} (no args)
+- initiate_claim_call: {"partyId": "optional party id — defaults to the insurer/TPA"}
+- send_document_request: {"title": "...", "partyId": "optional", "description": "...", "documentType": "...", "dueAt": "ISO date or omit"}
+- schedule_claim_follow_up: {"partyId": "optional", "dueAt": "ISO date or omit", "title": "optional"}
+- coordinate_claim: {} (executes the coordination plan within configured limits)
 
 Rules:
 - Use tools when the context summary is insufficient. Do not call the same tool twice with the same args.
 - propose_claim_action and draft_claim_appeal only create drafts/proposals for the user to approve — say so.
-- You cannot place phone calls, submit appeals, or change claim records. Say a human must confirm those.
+- initiate_claim_call places a real consent-first phone call to a claim party. It only succeeds when the party allows communication, the number is allowlisted, and daily/quiet-hour limits permit — if it returns callPlaced:false, relay the reason.
+- send_document_request creates a document request AND its secure upload link; give the user the link to pass to the party.
+- schedule_claim_follow_up creates an active insurer follow-up; the system will auto-dial the responsible party at the next reminder within the same limits.
+- coordinate_claim runs the coordination plan now: it auto-creates secure upload links for pending requests and schedules overdue-party follow-ups.
+- You cannot submit appeals to the insurer or change claim records directly. Appeals stay as drafts until the user sends them.
 - Keep answers concise and concrete. Mention document names/pages when citing evidence.`;
 
 function contextSummary(ctx: ClaimContext): string {

@@ -26,6 +26,10 @@ export const CLAIM_TOOLS = [
   "get_coordination_status",
   "prepare_escalation",
   "prepare_document_request",
+  "initiate_claim_call",
+  "send_document_request",
+  "schedule_claim_follow_up",
+  "coordinate_claim",
 ] as const;
 
 export type ClaimToolName = (typeof CLAIM_TOOLS)[number];
@@ -66,12 +70,18 @@ export const PROPOSED_ACTION_TOOLS: ReadonlySet<ClaimToolName> = new Set([
 ]);
 
 /**
- * Consequential tools would perform external side effects (calls, submissions,
- * document sharing, appeals). None exist yet — this set exists so the
- * permission model is explicit and any future addition is gated behind
- * approval.
+ * Consequential tools perform real external side effects (phone calls, secure
+ * share links, scheduled auto-dial follow-ups). They execute immediately but
+ * only within configured limits: party communication consent, the Twilio
+ * allowlist, per-action/per-claim daily call budgets and owner quiet hours.
+ * CLAIM_AUTO_CALLS_ENABLED=false disables automatic dialing entirely.
  */
-export const CONSEQUENTIAL_TOOLS: ReadonlySet<ClaimToolName> = new Set([]);
+export const CONSEQUENTIAL_TOOLS: ReadonlySet<ClaimToolName> = new Set([
+  "initiate_claim_call",
+  "send_document_request",
+  "schedule_claim_follow_up",
+  "coordinate_claim",
+]);
 
 export function isClaimTool(name: string): name is ClaimToolName {
   return (CLAIM_TOOLS as readonly string[]).includes(name);

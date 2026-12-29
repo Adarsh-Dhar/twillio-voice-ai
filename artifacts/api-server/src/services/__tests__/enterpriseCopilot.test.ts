@@ -41,17 +41,24 @@ describe("enterprise claim copilot tools", () => {
       "get_coordination_status", "get_workflow_status", "get_workflow_history",
       "get_sla_deadlines", "recommend_next_action", "get_escalation_recommendations",
       "prepare_escalation", "prepare_document_request",
+      "initiate_claim_call", "send_document_request",
+      "schedule_claim_follow_up", "coordinate_claim",
     ]) {
       expect(CLAIM_TOOLS).toContain(tool);
     }
-    // Read tools never mutate; proposals require approval; nothing consequential exists yet.
+    // Read tools never mutate; proposals require approval; consequential tools
+    // execute real actions but only within configured limits.
     for (const t of ["get_workflow_history", "get_sla_deadlines", "get_coordination_status", "get_valuation_benchmarks"]) {
       expect(READ_ONLY_TOOLS.has(t as any)).toBe(true);
       expect(PROPOSED_ACTION_TOOLS.has(t as any)).toBe(false);
     }
     expect(PROPOSED_ACTION_TOOLS.has("prepare_document_request")).toBe(true);
     expect(PROPOSED_ACTION_TOOLS.has("prepare_escalation")).toBe(true);
-    expect(CONSEQUENTIAL_TOOLS.size).toBe(0);
+    for (const t of ["initiate_claim_call", "send_document_request", "schedule_claim_follow_up", "coordinate_claim"]) {
+      expect(CONSEQUENTIAL_TOOLS.has(t as any)).toBe(true);
+      expect(READ_ONLY_TOOLS.has(t as any)).toBe(false);
+      expect(PROPOSED_ACTION_TOOLS.has(t as any)).toBe(false);
+    }
   });
 
   it("enterprise read tools return claim-scoped data for the owner", async () => {

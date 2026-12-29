@@ -9,7 +9,9 @@ import { getLatestAssessment, runReadinessAssessment } from "../readiness/readin
 import { getClaimCapabilities } from "../integrations/integrationManager";
 import { getPartyResponsibilities } from "../coordination/partyDirectory";
 import { getCoordinationTimeline } from "../coordination/coordinationTimeline";
-import { listDocumentRequests, createDocumentRequest } from "../coordination/documentRequests";
+import { listDocumentRequests, createDocumentRequest, shareDocumentRequest } from "../coordination/documentRequests";
+import { executeCoordinationPlan } from "../coordination/coordinationExecutor";
+import { placeFollowUpCall } from "../actions/autoCallService";
 import { getWorkflowStatus, getWorkflowHistory } from "../workflows/workflowHistory";
 import { findEscalations, prepareEscalations } from "../workflows/escalationEngine";
 import { findBenchmarks } from "../valuation/benchmarkRetriever";
@@ -541,6 +543,160 @@ export async function executeClaimTool(
         ok: true,
         data: { draftId: draft.id, version: draft.version, note: "Appeal draft saved for your review. It is never submitted automatically." },
         citations: [{ type: "dispute" as const, id: disputeId ?? claimId, label: `Appeal draft v${draft.version}` }],
+      };
+    }
+
+    case "initiate_claim_call": {
+      const partyId = typeof args.partyId === "string" ? args.partyId : null;
+      if (partyId) {
+        const party = await prisma.claimParty.findFirst({ where: { id: partyId, claimId }, select: { id: true } });
+        if (!party) return { ok: false, citations: [], error: "Party not found on this claim" };
+      }
+      const result = await placeFollowUpCall({
+        claimId,
+        ownerId,
+        partyId,
+        source: "copilot",
+        ivr: typeof args.ivr === "string" ? args.ivr : undefined,
+        language: typeof args.language === "string" ? args.language : undefined,
+      });
+      if (!result.ok) {
+        return { ok: true, data: { callPlaced: false, reason: result.reason }, citations: [] };
+      }
+      return {
+        ok: true,
+        data: {
+          callPlaced: true,
+          callSid: result.sid,
+          note: "Call placed through the consent-first Twilio flow. The transcript and outcome will appear on the claim timeline.",
+        },
+        citations: [{ type: "event" as const, id: claimId, label: "Follow-up call placed" }],
+      };
+    }
+
+    case "send_document_request": {
+      const title = String(args.title ?? "").trim();
+      if (!title) return { ok: false, citations: [], error: "title is required" };
+      const partyId = typeof args.partyId === "string" ? args.partyId : null;
+      if (partyId) {
+        const party = await prisma.claimParty.findFirst({ where: { id: partyId, claimId } });
+        if (!party) return { ok: false, citations: [], error: "Party not found on this claim" };
+      }
+      const dueAt = typeof args.dueAt === "string" && !Number.isNaN(new Date(args.dueAt).getTime()) ? new Date(args.dueAt) : null;
+      const trimmedTitle = title.slice(0, 300);
+
+      // Reuse an identical open request instead of duplicating it.
+      let request = await prisma.documentRequest.findFirst({
+        where: { claimId, title: trimmedTitle, partyId, status: { in: ["pending", "shared"] } },
+      });
+      if (!request) {
+        request = await createDocumentRequest({
+          claimId,
+          partyId,
+          title: trimmedTitle,
+          description: typeof args.description === "string" ? args.description.slice(0, 5000) : null,
+          documentType: typeof args.documentType === "string" ? args.documentType : null,
+          dueAt,
+          requestedBy: ownerId,
+        });
+      }
+
+      if (request.status !== "pending") {
+        return {
+          ok: true,
+          data: { requestId: request.id, status: request.status, note: "An open request already exists for this item." },
+          citations: [{ type: "evidence" as const, id: request.id, label: `Request: ${request.title} (${request.status})` }],
+        };
+      }
+
+      const shared = await shareDocumentRequest({ claimId, requestId: request.id }).catch(() => null);
+      if (!shared) {
+        return {
+          ok: true,
+          data: { requestId: request.id, status: request.status, note: "Request created, but the secure link could not be generated. Create it from the Coordination tab." },
+          citations: [{ type: "evidence" as const, id: request.id, label: `Request: ${request.title}` }],
+        };
+      }
+      await prisma.claimEvent.create({
+        data: {
+          claimId,
+          type: "system",
+          summary: `Secure upload link created for: ${request.title}`,
+          data: { source: "copilot", documentRequestId: request.id, partyId: request.partyId, shareId: shared.share.id },
+        },
+      }).catch(() => {});
+      return {
+        ok: true,
+        data: {
+          requestId: request.id,
+          status: "shared",
+          shareUrl: shared.url,
+          note: "Secure upload link created. Send this link to the party — it grants upload access to this request only and expires automatically.",
+        },
+        citations: [{ type: "evidence" as const, id: request.id, label: `Request: ${request.title} (link created)` }],
+      };
+    }
+
+    case "schedule_claim_follow_up": {
+      const partyId = typeof args.partyId === "string" ? args.partyId : null;
+      if (partyId) {
+        const party = await prisma.claimParty.findFirst({ where: { id: partyId, claimId }, select: { id: true } });
+        if (!party) return { ok: false, citations: [], error: "Party not found on this claim" };
+      }
+      const dueAt =
+        typeof args.dueAt === "string" && !Number.isNaN(new Date(args.dueAt).getTime())
+          ? new Date(args.dueAt)
+          : new Date(Date.now() + 24 * 3600_000);
+      const title = (typeof args.title === "string" && args.title.trim() ? args.title.trim() : `Follow up on claim ${ctx.claim.claimNumber ?? claimId}`).slice(0, 300);
+
+      let responsiblePartyId = partyId;
+      if (!responsiblePartyId) {
+        const party = await prisma.claimParty.findFirst({
+          where: { claimId, role: { in: ["insurer", "tpa"] } },
+          orderBy: { createdAt: "asc" },
+          select: { id: true },
+        });
+        responsiblePartyId = party?.id ?? null;
+      }
+
+      const { action, created } = await proposeClaimAction({
+        claimId,
+        title,
+        description: typeof args.description === "string" ? args.description.slice(0, 2000) : null,
+        category: "insurer_follow_up",
+        responsiblePartyId,
+        dueAt,
+        requiresApproval: false,
+        sourceType: "system",
+        sourceId: `followup:${dueAt.toISOString().slice(0, 10)}`,
+        actorId: ownerId,
+      });
+      return {
+        ok: true,
+        data: {
+          actionId: action.id,
+          status: action.status,
+          created,
+          note: created
+            ? "Follow-up scheduled. At the next reminder the system will attempt an automatic call to the responsible party within configured limits (consent, allowlist, daily budgets, quiet hours)."
+            : "An identical follow-up already exists for this claim.",
+        },
+        citations: [{ type: "action" as const, id: action.id, label: action.title }],
+      };
+    }
+
+    case "coordinate_claim": {
+      const result = await executeCoordinationPlan(claimId, { minRequestAgeMinutes: 0 });
+      return {
+        ok: true,
+        data: {
+          ...result,
+          note: "Executed the coordination plan within configured limits. Secure links are recorded on the claim timeline; follow-up calls still respect call budgets and quiet hours.",
+        },
+        citations: [
+          ...result.shared.slice(0, 5).map((s) => ({ type: "evidence" as const, id: s.requestId, label: `Shared: ${s.title}` })),
+          ...result.followUpsScheduled.slice(0, 5).map((f) => ({ type: "action" as const, id: f.actionId, label: f.title })),
+        ],
       };
     }
   }

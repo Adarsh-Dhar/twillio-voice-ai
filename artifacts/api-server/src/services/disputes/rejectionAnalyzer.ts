@@ -9,6 +9,10 @@ export interface RejectionAnalysis {
   missingEvidence: string[];
   questionsForInsurer: string[];
   possibleResponse: string[];
+  /** ISO-8601 appeal/representation deadline stated in the documents, if any. */
+  appealDeadline?: string | null;
+  /** Verbatim quote from the documents that states the deadline. */
+  appealDeadlineQuote?: string | null;
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
@@ -24,8 +28,10 @@ Never say the insurer acted unlawfully and never guarantee an appeal outcome. Re
 "missingEvidence":[string],
 "questionsForInsurer":[string],
 "possibleResponse":[string],
+"appealDeadline":string|null,
+"appealDeadlineQuote":string|null,
 "settlementItems":[{"description":string,"claimedAmount":string,"approvedAmount":string,"deductionReason":string|null,"quantity":string|null}]}
-Use null or [] when the information is not present. settlementItems lists each deducted line with claimed vs approved amounts.`;
+Use null or [] when the information is not present. appealDeadline is the last date (ISO-8601 YYYY-MM-DD) by which the policyholder may appeal or represent the claim, and appealDeadlineQuote is the verbatim sentence stating it. Never invent a deadline that is not in the documents. settlementItems lists each deducted line with claimed vs approved amounts.`;
 
 export interface RejectionAnalysisResult extends RejectionAnalysis {
   settlementItems: SettlementItem[];
@@ -53,6 +59,8 @@ export async function analyzeRejection(context: {
     missingEvidence: list(raw?.missingEvidence),
     questionsForInsurer: list(raw?.questionsForInsurer),
     possibleResponse: list(raw?.possibleResponse),
+    appealDeadline: str(raw?.appealDeadline) ?? null,
+    appealDeadlineQuote: str(raw?.appealDeadlineQuote) ?? null,
     settlementItems: parseSettlementItems(raw?.settlementItems),
   };
 }
