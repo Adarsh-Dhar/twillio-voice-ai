@@ -279,6 +279,127 @@ describe("copilot consequential tools", () => {
     const data = result?.data as { shared: unknown[]; followUpsScheduled: unknown[] };
     expect(data.shared.length).toBeGreaterThan(0);
   });
+
+  it("coordinate_claim runs via an approved action even when background coordination is disabled", async () => {
+    const { owner, claim, partyId } = await fixture();
+    const request = await prisma.documentRequest.create({
+      data: { claimId: claim.id, partyId, title: "Itemized bill", status: "pending" },
+    });
+    process.env.CLAIM_AUTO_COORDINATION_ENABLED = "false";
+    const { result } = await approveViaPendingAction(owner, claim, "coordinate_claim", {});
+    expect(result?.ok).toBe(true);
+    const data = result?.data as { shared: { requestId: string }[] };
+    expect(data.shared.map((s) => s.requestId)).toContain(request.id);
+    const share = await prisma.externalShare.findFirst({
+      where: { resourceType: "document_request", resourceId: request.id, revokedAt: null },
+    });
+    expect(share).not.toBeNull();
+  });
+
+  it("background coordination stays disabled when the flag is false, even with persisted claim approval", async () => {
+    const { owner, claim, partyId } = await fixture();
+    const request = await prisma.documentRequest.create({
+      data: { claimId: claim.id, partyId, title: "Old bill", status: "pending", createdAt: new Date(Date.now() - 2 * 3600_000) },
+    });
+    process.env.CLAIM_AUTO_COORDINATION_ENABLED = "false";
+    await prisma.claim.update({
+      where: { id: claim.id },
+      data: { autoCoordinationApprovedAt: new Date(), autoCoordinationApprovedBy: owner.id },
+    });
+    expect(await runCoordinationTick(new Date())).toBe(0);
+    expect(await prisma.externalShare.count({ where: { resourceId: request.id } })).toBe(0);
+    const res = await executeCoordinationPlan(claim.id, { minRequestAgeMinutes: 0, requirePersistedApproval: true });
+    expect(res.shared).toHaveLength(0);
+  });
+
+  it("coordinate_claim rejects direct execution without an approved pending action", async () => {
+    const { owner, claim } = await fixture();
+    const ctx = await buildClaimContext(owner.id, claim.id);
+    expect(ctx).not.toBeNull();
+    const res = await executeClaimTool("coordinate_claim", {}, ctx!, owner.id);
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/approved pending action/);
+  });
+
+  it("an unapproved or mismatched pending action cannot bypass the disabled flag", async () => {
+    const { owner, claim, partyId } = await fixture();
+    await prisma.documentRequest.create({
+      data: { claimId: claim.id, partyId, title: "Bill", status: "pending" },
+    });
+    process.env.CLAIM_AUTO_COORDINATION_ENABLED = "false";
+    const convo = await prisma.claimCopilotConversation.create({
+      data: { ownerId: owner.id, claimId: claim.id, title: "test" },
+    });
+    const pending = await createCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo.id, toolName: "coordinate_claim", arguments: {},
+    });
+
+    // Still "pending" — never approved.
+    const unapproved = await executeCoordinationPlan(claim.id, {
+      minRequestAgeMinutes: 0,
+      approvedAction: { pendingActionId: pending.id, ownerId: owner.id },
+    });
+    expect(unapproved.shared).toHaveLength(0);
+    expect(unapproved.blocked).toBeTruthy();
+
+    // Right action id, wrong owner.
+    const other = await prisma.account.create({ data: { email: `${runId}-other@example.com`, name: "Other" } });
+    created.accounts.push(other.id);
+    const wrongOwner = await executeCoordinationPlan(claim.id, {
+      minRequestAgeMinutes: 0,
+      approvedAction: { pendingActionId: pending.id, ownerId: other.id },
+    });
+    expect(wrongOwner.shared).toHaveLength(0);
+    expect(wrongOwner.blocked).toBeTruthy();
+    expect(await prisma.externalShare.count({ where: { claimId: claim.id } })).toBe(0);
+  });
+
+  it("repeated approval cannot duplicate coordination actions", async () => {
+    const { owner, claim, partyId } = await fixture();
+    const request = await prisma.documentRequest.create({
+      data: { claimId: claim.id, partyId, title: "Discharge summary", status: "pending" },
+    });
+    process.env.CLAIM_AUTO_COORDINATION_ENABLED = "false";
+
+    const convo = await prisma.claimCopilotConversation.create({
+      data: { ownerId: owner.id, claimId: claim.id, title: "test" },
+    });
+    const pending = await createCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo.id, toolName: "coordinate_claim", arguments: {},
+    });
+    const first = await approveCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo.id, actionId: pending.id,
+    });
+    expect(first.result?.ok).toBe(true);
+    expect(await prisma.externalShare.count({
+      where: { resourceType: "document_request", resourceId: request.id, revokedAt: null },
+    })).toBe(1);
+
+    // Re-approving the same action returns the stored result — no re-run.
+    const again = await approveCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo.id, actionId: pending.id,
+    });
+    expect(again.result?.ok).toBe(true);
+    expect(await prisma.externalShare.count({
+      where: { resourceType: "document_request", resourceId: request.id },
+    })).toBe(1);
+
+    // A fresh approval for the same intent runs again but stays idempotent:
+    // the live share already exists, so no duplicate link is created.
+    const convo2 = await prisma.claimCopilotConversation.create({
+      data: { ownerId: owner.id, claimId: claim.id, title: "test2" },
+    });
+    const pending2 = await createCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo2.id, toolName: "coordinate_claim", arguments: {},
+    });
+    const second = await approveCopilotPendingAction({
+      ownerId: owner.id, claimId: claim.id, conversationId: convo2.id, actionId: pending2.id,
+    });
+    expect(second.result?.ok).toBe(true);
+    expect(await prisma.externalShare.count({
+      where: { resourceType: "document_request", resourceId: request.id },
+    })).toBe(1);
+  });
 });
 
 describe("appeal deadline validation", () => {

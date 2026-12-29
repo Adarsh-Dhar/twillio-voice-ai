@@ -59,6 +59,8 @@ export interface CoordinationRunResult {
   shared: { requestId: string; title: string; partyId: string | null; url: string }[];
   followUpsScheduled: { actionId: string; title: string; partyId: string }[];
   skipped: { partyId: string; reason: string }[];
+  /** Set when an explicitly approved run was refused — callers must not report success. */
+  blocked?: string;
 }
 
 /**
@@ -72,16 +74,50 @@ export async function executeCoordinationPlan(claimId: string, opts: {
   now?: Date;
   /** When true, the claim must carry a persisted owner approval to run unattended. */
   requirePersistedApproval?: boolean;
+  /**
+   * Explicit one-time approval: the id of a copilot pending action the owner
+   * approved for `coordinate_claim`. When valid, this bypasses ONLY the
+   * background auto-coordination flag — it is still bound by every other
+   * limit (share caps, live-share idempotency, follow-up dedupe, archived
+   * claims). It never substitutes for `requirePersistedApproval` on the
+   * background worker path.
+   */
+  approvedAction?: { pendingActionId: string; ownerId: string };
 } = {}): Promise<CoordinationRunResult> {
   const now = opts.now ?? new Date();
   const empty: CoordinationRunResult = { shared: [], followUpsScheduled: [], skipped: [] };
-  if (!autoCoordinationEnabled()) return empty;
+  const blocked = (reason: string): CoordinationRunResult => ({ ...empty, blocked: reason });
+
+  // Validate the explicit approval before anything else runs. The pending
+  // action must belong to this owner and claim, be a coordinate_claim action,
+  // be in an approved/executing state, and not already executed.
+  let explicitApproval = false;
+  if (opts.approvedAction) {
+    const pending = await prisma.claimCopilotPendingAction.findFirst({
+      where: {
+        id: opts.approvedAction.pendingActionId,
+        ownerId: opts.approvedAction.ownerId,
+        claimId,
+        toolName: "coordinate_claim",
+        status: { in: ["approved", "executing"] },
+      },
+      select: { id: true },
+    });
+    explicitApproval = !!pending;
+    if (!explicitApproval) {
+      return blocked("Coordination was not executed: the approved action is missing, not approved, already executed, or does not belong to this claim.");
+    }
+  }
+
+  if (!autoCoordinationEnabled() && !explicitApproval) return empty;
 
   const claim = await prisma.claim.findUnique({
     where: { id: claimId },
     select: { id: true, ownerId: true, archivedAt: true, autoCoordinationApprovedAt: true },
   });
-  if (!claim || claim.archivedAt) return empty;
+  if (!claim || claim.archivedAt) {
+    return opts.approvedAction ? blocked("Coordination was not executed: the claim was not found or is archived.") : empty;
+  }
   if (opts.requirePersistedApproval && !claim.autoCoordinationApprovedAt) return empty;
 
   const minAgeMs = num(process.env.CLAIM_AUTO_SHARE_MIN_AGE_MINUTES, 60) * 60_000;

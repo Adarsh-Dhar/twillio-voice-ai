@@ -744,7 +744,19 @@ export async function executeClaimTool(
     }
 
     case "coordinate_claim": {
-      const result = await executeCoordinationPlan(claimId, { minRequestAgeMinutes: 0 });
+      // The approved pendingActionId is passed through so an individually
+      // approved copilot action can run its one-time plan even when the
+      // background auto-coordination flag is off. executeCoordinationPlan
+      // re-validates the approval and reports `blocked` if it does not hold.
+      const result = await executeCoordinationPlan(claimId, {
+        minRequestAgeMinutes: 0,
+        approvedAction: execution?.pendingActionId
+          ? { pendingActionId: execution.pendingActionId, ownerId }
+          : undefined,
+      });
+      if (result.blocked) {
+        return { ok: false, citations: [], error: result.blocked };
+      }
       return {
         ok: true,
         data: {
