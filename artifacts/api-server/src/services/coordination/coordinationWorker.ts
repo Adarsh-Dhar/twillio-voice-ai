@@ -24,7 +24,9 @@ export async function runCoordinationTick(now = new Date()): Promise<number> {
       status: "pending",
       partyId: { not: null },
       createdAt: { lte: cutoff },
-      claim: { archivedAt: null },
+      // The background worker only touches claims whose owner explicitly
+      // persisted approval for automatic coordination.
+      claim: { archivedAt: null, autoCoordinationApprovedAt: { not: null } },
     },
     _min: { createdAt: true },
     orderBy: { _min: { createdAt: "asc" } },
@@ -34,7 +36,7 @@ export async function runCoordinationTick(now = new Date()): Promise<number> {
   let processed = 0;
   for (const { claimId } of pending) {
     try {
-      await executeCoordinationPlan(claimId, { now });
+      await executeCoordinationPlan(claimId, { now, requirePersistedApproval: true });
       processed++;
     } catch (err) {
       logger.error({ err, claimId }, "coordination tick failed for claim");

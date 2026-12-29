@@ -30,6 +30,49 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX
 const ownedParty = (claimId: string, id: unknown) =>
   prisma.claimParty.findFirst({ where: { id: String(id), claimId } });
 
+// ── Automatic coordination approval ────────────────────────────────────────
+// The background coordination worker only runs for claims where the owner has
+// explicitly persisted approval. Approved copilot `coordinate_claim` actions
+// remain a separate, per-action approval path.
+
+router.get("/auto-approval", asyncHandler(async (_req, res) => {
+  const claim = await prisma.claim.findUnique({
+    where: { id: res.locals.claim.id },
+    select: { autoCoordinationApprovedAt: true, autoCoordinationApprovedBy: true },
+  });
+  res.json({
+    enabled: !!claim?.autoCoordinationApprovedAt,
+    approvedAt: claim?.autoCoordinationApprovedAt ?? null,
+    approvedBy: claim?.autoCoordinationApprovedBy ?? null,
+  });
+}, "Failed to load auto coordination approval"));
+
+router.post("/auto-approval", asyncHandler(async (req, res) => {
+  const claim = res.locals.claim;
+  const enabled = req.body?.enabled === true;
+  const updated = await prisma.claim.update({
+    where: { id: claim.id },
+    data: {
+      autoCoordinationApprovedAt: enabled ? new Date() : null,
+      autoCoordinationApprovedBy: enabled ? req.userId! : null,
+    },
+    select: { autoCoordinationApprovedAt: true, autoCoordinationApprovedBy: true },
+  });
+  await recordClaimEvent({
+    claimId: claim.id,
+    type: "edit",
+    summary: enabled
+      ? "Automatic coordination approved by policyholder"
+      : "Automatic coordination approval revoked",
+    data: { source: "user" },
+  }).catch(() => {});
+  res.json({
+    enabled: !!updated.autoCoordinationApprovedAt,
+    approvedAt: updated.autoCoordinationApprovedAt,
+    approvedBy: updated.autoCoordinationApprovedBy,
+  });
+}, "Failed to update auto coordination approval"));
+
 // ── Access grants ──────────────────────────────────────────────────────────
 
 router.get("/grants", asyncHandler(async (_req, res) => {

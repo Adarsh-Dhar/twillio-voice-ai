@@ -167,6 +167,39 @@ describe("source-verified appeal deadlines", () => {
     expect(await prisma.claimAction.findFirst({ where: { claimId: f.claim.id, dedupeKey: `appeal-deadline:${dispute.id}` } })).toBeNull();
   });
 
+  it("rejects a real on-page quote that does not state the extracted date", async () => {
+    const f = await fixture();
+    const localToken = signToken({ userId: f.owner.id, email: f.owner.email ?? "" });
+    const localApi = (path: string, init?: RequestInit) =>
+      fetch(`${baseUrl}/api${path}`, {
+        ...init,
+        headers: { "content-type": "application/json", authorization: `Bearer ${localToken}` },
+      });
+
+    const file = await sourceFile(f, [
+      { pageNumber: 1, text: "Your claim has been denied. You may contact our grievances team for further review of this decision." },
+    ]);
+    const dispute = await makeDispute(f.claim.id, file.id);
+
+    // The quote is verbatim on the page, but the extracted date is invented —
+    // the quote never states it, so it must NOT verify.
+    mockAnalysis({
+      appealDeadline: "2027-08-15",
+      appealDeadlineQuote: "You may contact our grievances team for further review of this decision",
+    });
+
+    const res = await localApi(`/claims/${f.claim.id}/disputes/${dispute.id}/analyze`, { method: "POST" });
+    expect(res.status).toBe(200);
+
+    const updated = await prisma.claimDispute.findUnique({ where: { id: dispute.id } });
+    expect(updated?.deadlineAt).toBeNull();
+    expect(updated?.deadlineVerificationStatus).toBe("unverified");
+    const extraction = (updated?.analysis as { deadlineExtraction?: { verified?: boolean; reason?: string } })
+      ?.deadlineExtraction;
+    expect(extraction?.verified).toBe(false);
+    expect(extraction?.reason).toMatch(/does not state the extracted date/);
+  });
+
   it("cannot verify a quote that only appears in a different document", async () => {
     const f = await fixture();
     const localToken = signToken({ userId: f.owner.id, email: f.owner.email ?? "" });

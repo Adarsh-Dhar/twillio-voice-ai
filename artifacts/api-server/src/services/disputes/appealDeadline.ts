@@ -67,6 +67,48 @@ export function findQuotePage(
   return null;
 }
 
+const MONTHS = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
+];
+
+/**
+ * Date spellings that unambiguously state `deadline`. Deliberately excludes
+ * mm/dd ordering: an ambiguous numeric date that cannot be tied to the
+ * extracted deadline must fall back to user confirmation, not verification.
+ */
+function statedDateVariants(deadline: Date): string[] {
+  const y = deadline.getUTCFullYear();
+  const m = deadline.getUTCMonth() + 1;
+  const d = deadline.getUTCDate();
+  const month = MONTHS[deadline.getUTCMonth()];
+  const mon = month.slice(0, 3);
+  const dd = String(d).padStart(2, "0");
+  const mm = String(m).padStart(2, "0");
+  return [
+    `${y}-${mm}-${dd}`,
+    `${dd}/${mm}/${y}`, `${d}/${m}/${y}`,
+    `${dd}-${mm}-${y}`, `${d}-${m}-${y}`,
+    `${dd}.${mm}.${y}`, `${d}.${m}.${y}`,
+    `${d} ${month} ${y}`, `${d} ${mon} ${y}`,
+    `${month} ${d}, ${y}`, `${month} ${d} ${y}`, `${mon} ${d}, ${y}`,
+    `${y}/${mm}/${dd}`, `${y}.${mm}.${dd}`,
+  ];
+}
+
+/**
+ * The extracted date must actually be stated inside the supporting quote —
+ * a real sentence from the document paired with an invented date is not
+ * verification. Relative deadlines ("within 30 days") cannot be resolved
+ * without a separately verified anchor date, so they never match here and
+ * fall through to the suggestion/confirmation path.
+ */
+export function dateStatedInQuote(deadline: Date, quote: string): boolean {
+  const q = normalize(quote);
+  if (!q) return false;
+  return statedDateVariants(deadline).some((v) => q.includes(normalize(v)));
+}
+
 export function validateAppealDeadline(candidate: AppealDeadlineCandidate): AppealDeadlineVerdict {
   const now = candidate.now ?? new Date();
   const reject = (reason: string): AppealDeadlineVerdict => ({
@@ -90,11 +132,16 @@ export function validateAppealDeadline(candidate: AppealDeadlineCandidate): Appe
 
   const quote = candidate.quote?.trim() ?? "";
   const pages = Array.isArray(candidate.sourcePages) ? candidate.sourcePages : null;
+  // Set when the quote IS found in the source but does not state the date —
+  // reported distinctly so the reviewer knows the quote was real but the
+  // date binding failed.
+  let quoteFoundButDateMissing = false;
 
-  // Page-level verification against the selected source document.
+  // Page-level verification against the selected source document. The quote
+  // must appear verbatim AND state the extracted date.
   if (pages) {
     const hit = quote ? findQuotePage(quote, pages) : null;
-    if (hit) {
+    if (hit && dateStatedInQuote(deadline, quote)) {
       return {
         deadlineAt: deadline,
         suggestedDeadlineAt: null,
@@ -105,13 +152,14 @@ export function validateAppealDeadline(candidate: AppealDeadlineCandidate): Appe
         sourceQuote: quote,
       };
     }
-    // Pages were supplied but the quote is not on any of them — fall through
-    // to suggestion handling below.
+    if (hit) quoteFoundButDateMissing = true;
+    // Pages were supplied but the quote is not verifiably tied to the date —
+    // fall through to suggestion handling below.
   } else {
     // Legacy path: whole-text verification (used when page structure is absent).
     const sourceText = candidate.sourceText ?? "";
-    const verified = quote.length > 0 && sourceText.length > 0 && quoteFoundInSource(quote, sourceText);
-    if (verified) {
+    const quoteInSource = quote.length > 0 && sourceText.length > 0 && quoteFoundInSource(quote, sourceText);
+    if (quoteInSource && dateStatedInQuote(deadline, quote)) {
       return {
         deadlineAt: deadline,
         suggestedDeadlineAt: null,
@@ -122,6 +170,7 @@ export function validateAppealDeadline(candidate: AppealDeadlineCandidate): Appe
         sourceQuote: quote,
       };
     }
+    if (quoteInSource) quoteFoundButDateMissing = true;
   }
 
   // Unverified: only a plausible FUTURE date may become a suggestion. A past
@@ -135,7 +184,9 @@ export function validateAppealDeadline(candidate: AppealDeadlineCandidate): Appe
       sourceDocumentId: null,
       sourcePage: null,
       sourceQuote: quote || null,
-      reason: quote ? "quote not found verbatim on the source document" : "no supporting quote extracted",
+      reason: quoteFoundButDateMissing
+        ? "quote found in source but does not state the extracted date"
+        : quote ? "quote not found verbatim on the source document" : "no supporting quote extracted",
     };
   }
   return reject(delta < 0 ? "past deadline without a verifiable quote" : "date too far in the future");

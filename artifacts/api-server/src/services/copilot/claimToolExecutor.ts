@@ -590,7 +590,14 @@ export async function executeClaimTool(
         idempotencyKey: execution?.pendingActionId ? `copilot-pending:${execution.pendingActionId}` : undefined,
       });
       if (!result.ok) {
-        return { ok: true, data: { callPlaced: false, reason: result.reason }, citations: [] };
+        // A call that was not placed is a FAILED action, not a success — the
+        // pending-action record must never show "executed" for a skipped dial
+        // (auto calls disabled, quiet hours, budget exhausted, party denied).
+        return {
+          ok: false,
+          error: `Call not placed: ${result.reason ?? "unknown reason"}`,
+          citations: [],
+        };
       }
       return {
         ok: true,

@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "@workspace/db-prisma";
 import { placeFollowUpCall, countAutoCalls, autoCallsEnabled } from "../actions/autoCallService";
 import { executeCoordinationPlan } from "../coordination/coordinationExecutor";
+import { runCoordinationTick } from "../coordination/coordinationWorker";
 import { validateAppealDeadline, quoteFoundInSource } from "../disputes/appealDeadline";
 import { buildClaimContext } from "../copilot/claimContext";
 import { executeClaimTool } from "../copilot/claimToolExecutor";
@@ -18,7 +19,7 @@ let seq = 0;
 const ENV_KEYS = [
   "CLAIM_AUTO_CALLS_ENABLED", "CLAIM_AUTO_CALLS_IN_TESTS",
   "CLAIM_AUTO_CALL_MAX_PER_CLAIM_PER_DAY", "CLAIM_AUTO_CALL_MAX_PER_ACTION",
-  "CLAIM_AUTO_COORDINATION_ENABLED", "CLAIM_AUTO_SHARE_MIN_AGE_MINUTES",
+  "CLAIM_AUTO_COORDINATION_ENABLED", "CLAIM_AUTO_COORDINATION_IN_TESTS", "CLAIM_AUTO_SHARE_MIN_AGE_MINUTES",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -55,6 +56,7 @@ beforeEach(() => {
   delete process.env.CLAIM_AUTO_CALL_MAX_PER_CLAIM_PER_DAY;
   delete process.env.CLAIM_AUTO_CALL_MAX_PER_ACTION;
   process.env.CLAIM_AUTO_COORDINATION_ENABLED = "true";
+  process.env.CLAIM_AUTO_COORDINATION_IN_TESTS = "true";
   process.env.CLAIM_AUTO_SHARE_MIN_AGE_MINUTES = "0";
 });
 
@@ -169,6 +171,39 @@ describe("coordination executor", () => {
     expect(res.shared).toHaveLength(0);
     expect(res.followUpsScheduled).toHaveLength(0);
   });
+
+  it("is off by default unless CLAIM_AUTO_COORDINATION_ENABLED=true", async () => {
+    const { claim, partyId } = await fixture();
+    await prisma.documentRequest.create({
+      data: { claimId: claim.id, partyId, title: "Bill", status: "pending" },
+    });
+    delete process.env.CLAIM_AUTO_COORDINATION_ENABLED;
+    const res = await executeCoordinationPlan(claim.id, { minRequestAgeMinutes: 0 });
+    expect(res.shared).toHaveLength(0);
+  });
+
+  it("the background worker requires persisted per-claim owner approval", async () => {
+    const { owner, claim, partyId } = await fixture();
+    const request = await prisma.documentRequest.create({
+      data: { claimId: claim.id, partyId, title: "Old bill", status: "pending", createdAt: new Date(Date.now() - 2 * 3600_000) },
+    });
+
+    // No persisted approval: the tick must not touch the claim.
+    expect(await runCoordinationTick(new Date())).toBe(0);
+    expect(await prisma.externalShare.count({ where: { resourceId: request.id } })).toBe(0);
+
+    // executeCoordinationPlan with requirePersistedApproval also refuses.
+    const refused = await executeCoordinationPlan(claim.id, { minRequestAgeMinutes: 0, requirePersistedApproval: true });
+    expect(refused.shared).toHaveLength(0);
+
+    // Owner persists approval — now the worker may run the plan.
+    await prisma.claim.update({
+      where: { id: claim.id },
+      data: { autoCoordinationApprovedAt: new Date(), autoCoordinationApprovedBy: owner.id },
+    });
+    await runCoordinationTick(new Date());
+    expect(await prisma.externalShare.count({ where: { resourceType: "document_request", resourceId: request.id, revokedAt: null } })).toBe(1);
+  });
 });
 
 describe("copilot consequential tools", () => {
@@ -226,14 +261,12 @@ describe("copilot consequential tools", () => {
     expect((event?.data as { source?: string })?.source).toBe("copilot");
   });
 
-  it("initiate_claim_call reports a reason when the party does not allow contact", async () => {
+  it("initiate_claim_call fails truthfully when the party does not allow contact", async () => {
     const { owner, claim, partyId } = await fixture();
     await prisma.claimParty.update({ where: { id: partyId! }, data: { communicationAllowed: false } });
     const { result } = await approveViaPendingAction(owner, claim, "initiate_claim_call", { partyId });
-    expect(result?.ok).toBe(true);
-    const data = result?.data as { callPlaced: boolean; reason?: string };
-    expect(data.callPlaced).toBe(false);
-    expect(data.reason).toBeTruthy();
+    expect(result?.ok).toBe(false);
+    expect(result?.error).toMatch(/Call not placed/);
   });
 
   it("coordinate_claim executes the plan for the claim", async () => {
@@ -254,11 +287,31 @@ describe("appeal deadline validation", () => {
 
   it("accepts a quote-verified deadline, including a past one", () => {
     const v = validateAppealDeadline({
-      raw: "2025-12-15", quote: "submit your appeal by 15 March 2026", sourceText: source, now,
+      raw: "2025-03-15", quote: "submit your appeal by 15 March 2025", sourceText: "You must submit your appeal by 15 March 2025. Failure to do so will close the claim.", now,
     });
-    // The quote is found verbatim in the source, so even a past date is accepted.
+    // The quote is found verbatim in the source and states the date, so even
+    // a past date is accepted.
     expect(v.accepted).toBe(true);
     expect(v.verified).toBe(true);
+  });
+
+  it("rejects a real quote that does not state the extracted date", () => {
+    // The sentence exists in the source, but it states a different date —
+    // pairing it with an invented deadline must not verify.
+    const v = validateAppealDeadline({
+      raw: "2026-03-15", quote: "submit your appeal by 15 March 2026", sourceText: source, now,
+    });
+    // Here the quote DOES state 2026-03-15, so this verifies — the mismatch
+    // case is covered by the next assertion with a different raw date.
+    expect(v.accepted).toBe(true);
+    const mismatch = validateAppealDeadline({
+      raw: "2026-04-01", quote: "submit your appeal by 15 March 2026", sourceText: source, now,
+    });
+    expect(mismatch.accepted).toBe(false);
+    expect(mismatch.verified).toBe(false);
+    expect(mismatch.deadlineAt).toBeNull();
+    expect(mismatch.suggestedDeadlineAt?.toISOString().slice(0, 10)).toBe("2026-04-01");
+    expect(mismatch.reason).toMatch(/does not state the extracted date/);
   });
 
   it("verifies the quote verbatim against source text", () => {

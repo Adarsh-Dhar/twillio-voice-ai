@@ -13,8 +13,18 @@ import { recordClaimEvent } from "../events/claimEvents";
  * claim timeline for the policyholder to pass along.
  */
 
+/**
+ * Kill switch: automatic coordination is OPT-IN — the env flag must be
+ * exactly "true", and the background worker additionally requires a persisted
+ * per-claim owner approval (see Claim.autoCoordinationApprovedAt). An approved
+ * copilot `coordinate_claim` action is the explicit per-run approval path.
+ */
 export function autoCoordinationEnabled(): boolean {
-  return process.env.CLAIM_AUTO_COORDINATION_ENABLED !== "false";
+  if (process.env.CLAIM_AUTO_COORDINATION_ENABLED !== "true") return false;
+  if ((process.env.VITEST === "true" || process.env.NODE_ENV === "test") && process.env.CLAIM_AUTO_COORDINATION_IN_TESTS !== "true") {
+    return false;
+  }
+  return true;
 }
 
 const num = (env: string | undefined, fallback: number) => {
@@ -60,6 +70,8 @@ export interface CoordinationRunResult {
 export async function executeCoordinationPlan(claimId: string, opts: {
   minRequestAgeMinutes?: number;
   now?: Date;
+  /** When true, the claim must carry a persisted owner approval to run unattended. */
+  requirePersistedApproval?: boolean;
 } = {}): Promise<CoordinationRunResult> {
   const now = opts.now ?? new Date();
   const empty: CoordinationRunResult = { shared: [], followUpsScheduled: [], skipped: [] };
@@ -67,9 +79,10 @@ export async function executeCoordinationPlan(claimId: string, opts: {
 
   const claim = await prisma.claim.findUnique({
     where: { id: claimId },
-    select: { id: true, ownerId: true, archivedAt: true },
+    select: { id: true, ownerId: true, archivedAt: true, autoCoordinationApprovedAt: true },
   });
   if (!claim || claim.archivedAt) return empty;
+  if (opts.requirePersistedApproval && !claim.autoCoordinationApprovedAt) return empty;
 
   const minAgeMs = num(process.env.CLAIM_AUTO_SHARE_MIN_AGE_MINUTES, 60) * 60_000;
   const minRequestAgeMinutes = opts.minRequestAgeMinutes ?? Math.round(minAgeMs / 60_000);

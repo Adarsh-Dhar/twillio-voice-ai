@@ -500,6 +500,8 @@ model Claim {
   reference        String?
   missingDocuments String?
   archivedAt       DateTime?
+  autoCoordinationApprovedAt DateTime?
+  autoCoordinationApprovedBy String?
   analysis         Json?
   policyId         String?
   createdAt        DateTime     @default(now())

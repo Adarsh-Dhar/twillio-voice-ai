@@ -21,6 +21,7 @@ interface PendingAction {
   description: string;
   status: string;
   expiresAt: string;
+  error?: string | null;
   arguments?: Record<string, any>;
 }
 
@@ -147,7 +148,15 @@ export function ClaimCopilotPanel({ claimId, open, onClose, openDocument, onNavi
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed');
-      toast({ description: decision === 'approve' ? 'Action approved and executed.' : 'Action rejected.' });
+      const status = data?.action?.status as string | undefined;
+      toast({
+        description: decision === 'approve'
+          ? status === 'executed' ? 'Action approved and executed.'
+            : status === 'failed' ? 'Action failed — see the result below.'
+            : `Action ${status?.replace(/_/g, ' ') ?? 'processed'}.`
+          : 'Action rejected.',
+        variant: status === 'failed' ? 'destructive' : undefined,
+      });
       void loadPending(convo.id);
     } catch (e) {
       toast({ variant: 'destructive', description: e instanceof Error ? e.message : 'Failed' });
@@ -220,9 +229,10 @@ export function ClaimCopilotPanel({ claimId, open, onClose, openDocument, onNavi
             {pendingActions.some((a) => a.status !== 'pending') && (
               <div className="space-y-1">
                 {pendingActions.filter((a) => a.status !== 'pending').slice(0, 3).map((a) => (
-                  <p key={a.id} className="rounded-lg border border-card-border px-2 py-1 text-xs text-muted-foreground">
-                    {a.title} — <b>{a.status.replace(/_/g, ' ')}</b>
-                  </p>
+                  <div key={a.id} className="rounded-lg border border-card-border px-2 py-1 text-xs text-muted-foreground">
+                    <p>{a.title} — <b>{a.status.replace(/_/g, ' ')}</b></p>
+                    {a.error && <p className="mt-0.5 text-destructive">{a.error}</p>}
+                  </div>
                 ))}
               </div>
             )}

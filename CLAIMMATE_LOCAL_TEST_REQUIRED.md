@@ -2,7 +2,64 @@
 
 Code-only work stops here. Everything below needs your machine, credentials or a phone.
 
-## Latest run (Mac, 2026-12-29 — agent guardrails final verification)
+## Latest run (Mac, 2026-12-29 — final guardrail patch)
+
+All commands run from the repo root on this machine against `TEST_DATABASE_URL`
+(`phone_agent_test` on localhost:5435). Every result below was executed.
+
+| Check | Result |
+|---|---|
+| `pnpm run db:generate` + `prisma validate` | passed — schema valid |
+| `DATABASE_URL="$TEST_DATABASE_URL" pnpm exec prisma migrate deploy` | passed — applied `20261229120000_claim_auto_coordination_approval` |
+| `pnpm run typecheck` | passed — zero errors, api-server & phone-agent |
+| `pnpm run build` | passed — api-server 7.0 MB bundle + phone-agent Vite (1768 modules) |
+| `pnpm --filter @workspace/api-server test` | **523 passed / 0 failed / 0 skipped — 77 test files, ~30s** |
+
+Final-guardrail patch (three correctness fixes):
+
+1. **Auto coordination can no longer bypass owner approval** —
+   `autoCoordinationEnabled()` is now opt-in (`CLAIM_AUTO_COORDINATION_ENABLED`
+   must be `"true"`, plus `CLAIM_AUTO_COORDINATION_IN_TESTS` under vitest);
+   `.env.example` default flipped to `false`. New persisted per-claim approval:
+   `Claim.autoCoordinationApprovedAt` / `autoCoordinationApprovedBy`, granted
+   or revoked via `GET/POST /claims/:claimId/coordination/auto-approval` and a
+   toggle in the Coordination tab. `runCoordinationTick` only selects approved
+   claims and calls `executeCoordinationPlan` with
+   `requirePersistedApproval: true`. Approved copilot `coordinate_claim`
+   actions remain a separate explicit approval path.
+2. **Appeal deadlines are bound to the quotation** — `validateAppealDeadline`
+   now requires the extracted date to be stated inside the supporting quote
+   (`dateStatedInQuote`, ISO + unambiguous day-month-year/month-name formats;
+   ambiguous mm/dd orderings deliberately excluded). A real on-page sentence
+   paired with an invented date now yields `suggestedDeadlineAt` +
+   `reason: "quote found in source but does not state the extracted date"`,
+   never `deadlineAt`. Relative deadlines without a verified anchor date fall
+   through to owner confirmation.
+3. **Failed calls are no longer reported as executed** —
+   `initiate_claim_call` in `claimToolExecutor.ts` returns `ok: false` with
+   `Call not placed: <reason>` when `placeFollowUpCall` does not dial, so the
+   pending action is recorded `failed` (or `needs_reconciliation` for
+   ambiguous provider errors) instead of `executed`. The Copilot panel now
+   shows the stored error on decided actions and toasts the real outcome.
+
+New/updated tests: `autoEngagement.test.ts` (+3: env default-off, worker
+per-claim approval gate, truthful call failure, date-binding unit cases),
+`appealDeadlineSource.test.ts` (+1: on-page quote not stating the date).
+
+Files changed in this patch:
+
+- `src/services/coordination/{coordinationExecutor,coordinationWorker}.ts`
+- `src/routes/claimCoordination.ts`
+- `src/services/disputes/appealDeadline.ts`
+- `src/services/copilot/claimToolExecutor.ts`
+- `src/services/__tests__/{autoEngagement,appealDeadlineSource}.test.ts`
+- `artifacts/phone-agent/.../copilot/ClaimCopilotPanel.tsx`,
+  `.../coordination/CoordinationTab.tsx`
+- `prisma/schema.prisma`, `prisma/schema.prod.prisma`,
+  `prisma/migrations/20261229120000_claim_auto_coordination_approval/`,
+  `.env.example`
+
+## Previous run (Mac, 2026-12-29 — agent guardrails final verification)
 
 All commands run from the repo root on this machine against `TEST_DATABASE_URL`
 (`phone_agent_test` on localhost:5435). Every result below was executed.
