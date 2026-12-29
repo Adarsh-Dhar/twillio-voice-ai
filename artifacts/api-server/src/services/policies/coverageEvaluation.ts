@@ -55,20 +55,43 @@ function claimFactText(facts: ClaimFactView[]): string {
   return facts.map((f) => `${f.key} ${f.value}`).join(" ");
 }
 
+const CANONICAL_TOTAL_FACT_KEYS = ["claim_total", "hospital_bill_total"] as const;
+const CANONICAL_DECIMAL = /^-?\d+(?:\.\d+)?$/;
+const ISO_CURRENCIES = new Set(
+  typeof (Intl as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf === "function"
+    ? (Intl as unknown as { supportedValuesOf: (k: string) => string[] }).supportedValuesOf("currency")
+    : [],
+);
+
+function decimalFromString(value: string): Decimal | null {
+  const normalized = value.trim();
+  if (!CANONICAL_DECIMAL.test(normalized)) return null;
+  try {
+    const amount = new Decimal(normalized);
+    return amount.isFinite() ? amount : null;
+  } catch {
+    return null;
+  }
+}
+
 function toDecimal(v: unknown): Decimal | null {
-  if (typeof v === "number" && Number.isFinite(v)) {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
     try {
       return new Decimal(v);
     } catch {
       return null;
     }
   }
-  if (typeof v === "string") {
-    try {
-      const amount = new Decimal(v.replace(/[,%\s]/g, ""));
-      return amount.isFinite() ? amount : null;
-    } catch {
-      return null;
+  if (typeof v === "string") return decimalFromString(v);
+  if (v !== null && typeof v === "object") {
+    const toString = (v as { toString?: unknown }).toString;
+    if (typeof toString === "function") {
+      try {
+        return decimalFromString(toString.call(v));
+      } catch {
+        return null;
+      }
     }
   }
   return null;
@@ -76,7 +99,25 @@ function toDecimal(v: unknown): Decimal | null {
 
 function normalizeCurrency(currency: string | null | undefined): string | null {
   const normalized = currency?.trim().toUpperCase();
-  return normalized || null;
+  return normalized && ISO_CURRENCIES.has(normalized) ? normalized : null;
+}
+
+const FACT_KEY_ALIASES: Record<string, string> = {
+  hospital_bill_total: "hospital_bill_total",
+  bill_total: "hospital_bill_total",
+  total_bill: "hospital_bill_total",
+  total_bill_amount: "hospital_bill_total",
+  hospital_bill_amount: "hospital_bill_total",
+  claim_total: "claim_total",
+  claim_amount: "claim_total",
+  claimed_amount: "claim_total",
+  total_claim_amount: "claim_total",
+  claim_value: "claim_total",
+};
+
+function normalizeFactKey(key: string): string {
+  const normalized = key.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return FACT_KEY_ALIASES[normalized] ?? normalized;
 }
 
 function toNumber(v: unknown): number | null {
@@ -85,11 +126,72 @@ function toNumber(v: unknown): number | null {
   return amount.toNumber();
 }
 
-function verifiedFinancialAmount(facts: ClaimFactView[]): { amount: Decimal; currency: string | null } | null {
-  for (const f of facts) {
-    if (!f.verified || !/amount|claimed|bill|total/i.test(f.key) || !hasUsableSource(f)) continue;
-    const amount = toDecimal(f.value);
-    if (amount != null) return { amount, currency: normalizeCurrency(f.currency) };
+interface MonetaryFact {
+  key: string;
+  amount: Decimal;
+  currency: string | null;
+}
+
+type MonetarySelection =
+  | { status: "found"; fact: MonetaryFact }
+  | { status: "missing" | "ambiguous" };
+
+function monetaryFact(f: ClaimFactView): MonetaryFact | null {
+  const amount = toDecimal(f.value);
+  if (amount == null) return null;
+  return { key: normalizeFactKey(f.key), amount, currency: normalizeCurrency(f.currency) };
+}
+
+function verifiedMonetaryFact(facts: ClaimFactView[], factKey: string): MonetarySelection {
+  const wantedKey = normalizeFactKey(factKey);
+  const candidates = facts.filter(
+    (f) => f.verified && normalizeFactKey(f.key) === wantedKey && hasUsableSource(f),
+  );
+  if (candidates.length === 0) return { status: "missing" };
+
+  const parsed = candidates
+    .map((f) => ({ fact: f, monetary: monetaryFact(f) }))
+    .filter((entry): entry is { fact: ClaimFactView; monetary: MonetaryFact } => entry.monetary != null);
+  if (parsed.length === 0) return { status: "ambiguous" };
+
+  const signatures = new Set(
+    parsed.map((entry) => `${entry.monetary.amount.toString()}|${entry.monetary.currency ?? ""}`),
+  );
+  if (signatures.size > 1) return { status: "ambiguous" };
+  return { status: "found", fact: parsed[0].monetary };
+}
+
+function verifiedTotalAmount(facts: ClaimFactView[]): MonetarySelection {
+  for (const key of CANONICAL_TOTAL_FACT_KEYS) {
+    const selected = verifiedMonetaryFact(facts, key);
+    if (selected.status !== "missing") return selected;
+  }
+  return { status: "missing" };
+}
+
+function linkedAmountFactKey(rule: { condition?: unknown }): string | null {
+  if (rule.condition === null || typeof rule.condition !== "object" || Array.isArray(rule.condition)) return null;
+  const condition = rule.condition as Record<string, unknown>;
+  const keys = [
+    "amountFactKey",
+    "factKey",
+    "componentFactKey",
+    "applicableFactKey",
+    "monetaryFactKey",
+    "amountBasis",
+    "amountFact",
+  ];
+  for (const key of keys) {
+    const value = condition[key];
+    if (typeof value === "string" && value.trim()) return normalizeFactKey(value);
+  }
+  const amount = condition.amount;
+  if (amount !== null && typeof amount === "object" && !Array.isArray(amount)) {
+    const nested = amount as Record<string, unknown>;
+    for (const key of ["factKey", "amountFactKey", "componentFactKey"]) {
+      const value = nested[key];
+      if (typeof value === "string" && value.trim()) return normalizeFactKey(value);
+    }
   }
   return null;
 }
@@ -186,9 +288,6 @@ export async function evaluateClaimCoverage(opts: {
   const verifiedFacts = facts.filter((f) => f.verified);
   const factText = claimFactText(verifiedFacts);
   const factKeywords = keywords(factText);
-  const financialAmount = verifiedFinancialAmount(verifiedFacts);
-  const claimAmount = financialAmount?.amount ?? null;
-  const claimCurrency = financialAmount?.currency ?? normalizeCurrency(claim.policy?.currency);
   const claimDate = findClaimDate(verifiedFacts);
   const policyStart = claim.policy?.effectiveFrom ?? version.effectiveFrom ?? null;
 
@@ -197,7 +296,6 @@ export async function evaluateClaimCoverage(opts: {
   let excludedHits = 0;
   let matchedCoverage = 0;
   let needsReview = 0;
-  let limitChecks = 0;
 
   for (const rule of rules) {
     const ruleSource = sourceOf(rule);
@@ -276,19 +374,58 @@ export async function evaluateClaimCoverage(opts: {
       case "deductible":
       case "co_payment":
       case "sub_limit": {
-        limitChecks++;
         const amount = toDecimal(rule.amountLimit);
         const pct = toDecimal(rule.percentageLimit);
-        const ruleCurrency = normalizeCurrency(rule.currency) ?? normalizeCurrency(claim.policy?.currency);
 
         if (amount == null && pct == null) {
           result = "requires_review";
           needsReview++;
           detail = "Limit rule exists but its numeric limit value is missing.";
-        } else if (claimAmount == null || (amount != null && !claimCurrency) || (amount != null && !ruleCurrency)) {
+          break;
+        }
+
+        const linkedFactKey = linkedAmountFactKey(rule);
+        let selection: MonetarySelection;
+        let selectionLabel: string;
+        if (linkedFactKey) {
+          selection = verifiedMonetaryFact(verifiedFacts, linkedFactKey);
+          selectionLabel = `linked monetary fact "${linkedFactKey}"`;
+        } else if (rule.ruleType === "sub_limit") {
           result = "requires_review";
           needsReview++;
-          detail = "Limit rule exists but claim or rule currency is missing; monetary comparison cannot be established.";
+          detail = "Sub-limit requires an explicit amountFactKey link to a verified component amount; the claim total cannot be substituted.";
+          break;
+        } else {
+          selection = verifiedTotalAmount(verifiedFacts);
+          selectionLabel = "canonical claim total";
+        }
+
+        if (selection.status !== "found") {
+          result = "requires_review";
+          needsReview++;
+          detail = selection.status === "ambiguous"
+            ? `Multiple verified sourced ${selectionLabel} values could not be reconciled; monetary comparison requires review.`
+            : `No verified sourced ${selectionLabel} is available; monetary comparison cannot be established.`;
+          break;
+        }
+
+        const claimAmount = selection.fact.amount;
+        const claimCurrency = selection.fact.currency;
+        const ruleCurrency = normalizeCurrency(rule.currency);
+        const ruleCurrencyInvalid = typeof rule.currency === "string" && rule.currency.trim().length > 0 && !ruleCurrency;
+
+        if (!claimCurrency) {
+          result = "requires_review";
+          needsReview++;
+          detail = `The verified ${selectionLabel} has a missing or invalid currency; monetary comparison requires review.`;
+        } else if (ruleCurrencyInvalid) {
+          result = "requires_review";
+          needsReview++;
+          detail = "The policy limit has an invalid currency; monetary comparison requires review.";
+        } else if (amount != null && !ruleCurrency) {
+          result = "requires_review";
+          needsReview++;
+          detail = "The policy limit has a missing currency; monetary comparison requires review.";
         } else if (amount != null && claimCurrency !== ruleCurrency) {
           result = "requires_review";
           needsReview++;
@@ -297,8 +434,8 @@ export async function evaluateClaimCoverage(opts: {
           const threshold = amount ?? claimAmount.mul(pct ?? 0).div(100);
           result = claimAmount.gt(threshold) ? "limit_applies" : "matched";
           detail = amount != null
-            ? `Claim amount ${claimAmount.toString()} ${claimCurrency} vs limit ${amount.toString()} ${ruleCurrency}.`
-            : `Claim amount ${claimAmount.toString()} ${claimCurrency} vs ${pct?.toString() ?? "0"}% of claimed.`;
+            ? `Claim amount from ${selection.fact.key} ${claimAmount.toString()} ${claimCurrency} vs limit ${amount.toString()} ${ruleCurrency}.`
+            : `Claim amount from ${selection.fact.key} ${claimAmount.toString()} ${claimCurrency} vs ${pct?.toString() ?? "0"}% of claimed.`;
         }
         break;
       }

@@ -1,3 +1,4 @@
+import Decimal from "decimal.js";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const { claim, policyVersion, coverageRule } = vi.hoisted(() => ({
@@ -214,7 +215,7 @@ describe("deterministic coverage evaluation", () => {
     claim.findUnique.mockResolvedValue(baseClaim([
       fact(),
       fact({
-        factKey: "claim_amount",
+        factKey: "claim_total",
         value: "100000",
         normalizedValue: "100000",
         verificationStatus: "unverified",
@@ -223,9 +224,9 @@ describe("deterministic coverage evaluation", () => {
     coverageRule.findMany.mockResolvedValue([
       rule({
         id: "r1",
-        ruleType: "sub_limit",
+        ruleType: "deductible",
         outcome: "limit_applies",
-        applicability: "Room rent sub-limit",
+        applicability: "Deductible",
         amountLimit: 50000,
       }),
     ]);
@@ -239,7 +240,7 @@ describe("deterministic coverage evaluation", () => {
     claim.findUnique.mockResolvedValue(baseClaim([
       fact(),
       fact({
-        factKey: "claim_amount",
+        factKey: "claim_total",
         value: "100000",
         normalizedValue: "100000",
         currency: "INR",
@@ -248,22 +249,23 @@ describe("deterministic coverage evaluation", () => {
     coverageRule.findMany.mockResolvedValue([
       rule({
         id: "r1",
-        ruleType: "sub_limit",
+        ruleType: "deductible",
         outcome: "limit_applies",
-        applicability: "Room rent sub-limit",
-        amountLimit: 50000,
+        applicability: "Deductible",
+        amountLimit: new Decimal("50000.00"),
       }),
     ]);
 
     const res = await evaluateClaimCoverage({ claimId: "c1" });
     expect(res?.rulesEvaluated[0].result).toBe("limit_applies");
+    expect(res?.rulesEvaluated[0].detail).toContain("INR");
   });
 
   it("a verified financial amount without source information cannot trigger a limit result", async () => {
     claim.findUnique.mockResolvedValue(baseClaim([
       fact(),
       fact({
-        factKey: "claim_amount",
+        factKey: "claim_total",
         value: "100000",
         normalizedValue: "100000",
         currency: "INR",
@@ -274,9 +276,9 @@ describe("deterministic coverage evaluation", () => {
     coverageRule.findMany.mockResolvedValue([
       rule({
         id: "r1",
-        ruleType: "sub_limit",
+        ruleType: "deductible",
         outcome: "limit_applies",
-        applicability: "Room rent sub-limit",
+        applicability: "Deductible",
         amountLimit: 50000,
       }),
     ]);
@@ -301,7 +303,7 @@ describe("deterministic coverage evaluation", () => {
     claim.findUnique.mockResolvedValue(baseClaim([
       fact(),
       fact({
-        factKey: "claim_amount",
+        factKey: "claim_total",
         value: "100000",
         normalizedValue: "100000",
         currency: "USD",
@@ -309,9 +311,9 @@ describe("deterministic coverage evaluation", () => {
     ]));
     coverageRule.findMany.mockResolvedValue([
       rule({
-        ruleType: "sub_limit",
+        ruleType: "deductible",
         outcome: "limit_applies",
-        applicability: "Room rent sub-limit",
+        applicability: "Deductible",
         amountLimit: 50000,
         currency: "INR",
       }),
@@ -323,23 +325,45 @@ describe("deterministic coverage evaluation", () => {
     expect(res?.assessment).toBe("requires_review");
   });
 
-  it("requires review when a monetary limit has no claim currency", async () => {
-    claim.findUnique.mockResolvedValue({
-      ...baseClaim([
-        fact(),
-        fact({
-          factKey: "claim_amount",
-          value: "100000",
-          normalizedValue: "100000",
-        }),
-      ]),
-      policy: { effectiveFrom: new Date("2025-01-01"), effectiveTo: new Date("2026-12-31"), currency: null },
-    });
+  it("requires review when the verified claim total has no currency despite a policy currency", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "claim_total",
+        value: "100000",
+        normalizedValue: "100000",
+      }),
+    ]));
     coverageRule.findMany.mockResolvedValue([
       rule({
-        ruleType: "sub_limit",
+        ruleType: "deductible",
         outcome: "limit_applies",
-        applicability: "Room rent sub-limit",
+        applicability: "Deductible",
+        amountLimit: 50000,
+        currency: "INR",
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.rulesEvaluated[0].detail).toMatch(/currency/i);
+  });
+
+  it("requires review when the policy limit has no currency", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "claim_total",
+        value: "100000",
+        normalizedValue: "100000",
+        currency: "INR",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        ruleType: "deductible",
+        outcome: "limit_applies",
+        applicability: "Deductible",
         amountLimit: 50000,
         currency: null,
       }),
@@ -348,5 +372,115 @@ describe("deterministic coverage evaluation", () => {
     const res = await evaluateClaimCoverage({ claimId: "c1" });
     expect(res?.rulesEvaluated[0].result).toBe("requires_review");
     expect(res?.rulesEvaluated[0].detail).toMatch(/currency/i);
+  });
+
+  it("requires review when a monetary currency is not a supported ISO 4217 code", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "claim_total",
+        value: "100000",
+        normalizedValue: "100000",
+        currency: "AAA",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        ruleType: "deductible",
+        outcome: "limit_applies",
+        applicability: "Deductible",
+        amountLimit: 50000,
+        currency: "INR",
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.rulesEvaluated[0].detail).toMatch(/currency/i);
+  });
+
+  it("evaluates a percentage limit with Decimal arithmetic", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "claim_total",
+        value: "100000",
+        normalizedValue: "100000",
+        currency: "INR",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "co_payment",
+        outcome: "limit_applies",
+        applicability: "Co-payment",
+        percentageLimit: new Decimal("10.5"),
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("limit_applies");
+    expect(res?.rulesEvaluated[0].detail).toContain("10.5%");
+  });
+
+  it("does not use the hospital bill total for an unlinked room-rent sub-limit", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "hospital_bill_total",
+        value: "100000",
+        normalizedValue: "100000",
+        currency: "INR",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "sub_limit",
+        outcome: "limit_applies",
+        applicability: "Room rent sub-limit",
+        condition: { component: "room rent" },
+        amountLimit: 50000,
+        currency: "INR",
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("requires_review");
+    expect(res?.rulesEvaluated[0].detail).toMatch(/amountFactKey|component amount/i);
+  });
+
+  it("evaluates a sub-limit against an explicitly linked component amount", async () => {
+    claim.findUnique.mockResolvedValue(baseClaim([
+      fact(),
+      fact({
+        factKey: "hospital_bill_total",
+        value: "100000",
+        normalizedValue: "100000",
+        currency: "INR",
+      }),
+      fact({
+        factKey: "room_rent_total",
+        value: "60000",
+        normalizedValue: "60000",
+        currency: "INR",
+      }),
+    ]));
+    coverageRule.findMany.mockResolvedValue([
+      rule({
+        id: "r1",
+        ruleType: "sub_limit",
+        outcome: "limit_applies",
+        applicability: "Room rent sub-limit",
+        condition: { amountFactKey: "room_rent_total" },
+        amountLimit: 50000,
+        currency: "INR",
+      }),
+    ]);
+
+    const res = await evaluateClaimCoverage({ claimId: "c1" });
+    expect(res?.rulesEvaluated[0].result).toBe("limit_applies");
+    expect(res?.rulesEvaluated[0].detail).toContain("room_rent_total");
   });
 });

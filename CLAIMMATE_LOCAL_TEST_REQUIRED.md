@@ -2,6 +2,30 @@
 
 Code-only work stops here. Everything below needs your machine, credentials or a phone.
 
+## Latest run (Mac, 2026-12-29 — coverage currency correction)
+
+| Check | Result |
+|---|---|
+| `pnpm run typecheck` | passed — strict `tsc --build` libs + `tsc --noEmit` api-server & phone-agent, zero errors |
+| `pnpm run build` | passed — Prisma Client 6.19.3, api-server bundle 6.9 MB, phone-agent Vite build (1768 modules); Vite reported sourcemap-resolution warnings for `tooltip.tsx`/`label.tsx` but exited successfully |
+| `pnpm --filter @workspace/api-server test` | **466 passed / 0 failed / 0 skipped — 72 test files, ~26s** |
+| `cd artifacts/api-server && pnpm vitest run src/services/__tests__/coverageEvaluation.test.ts` | **23 passed / 0 failed** |
+
+Coverage-evaluation correction verified in this run:
+
+- `amountLimit` / `percentageLimit` accept JavaScript numbers, canonical numeric strings, and Decimal-like objects through their canonical `toString()` value; values are never routed through JavaScript `Number`.
+- Monetary comparisons require an explicitly recorded valid ISO 4217 currency on the verified sourced financial fact and, for fixed amount limits, on the coverage rule. Policy currency is no longer inferred for claim amounts.
+- Currency codes are checked against Node's `Intl.supportedValuesOf("currency")` ISO 4217 list; `AAA` and other unsupported codes produce `requires_review`.
+- Financial facts are limited to canonical `claim_total` / `hospital_bill_total` keys (with the known extraction aliases normalized). Conflicting verified totals produce `requires_review` rather than an arbitrary choice.
+- `deductible`, `co_payment`, and explicitly linked monetary facts use verified sourced amounts; unlinked `sub_limit` rules require `condition.amountFactKey` (or an equivalent explicit fact-key field) and otherwise return `requires_review` instead of substituting the claim total.
+- Regression coverage includes Decimal amount/percentage limits, missing fact/rule currency, invalid `AAA`, USD-vs-INR mismatch, INR-vs-INR comparison, unlinked room-rent sub-limit, and explicitly linked component amount.
+
+Files changed in this pass:
+
+- `artifacts/api-server/src/services/policies/coverageEvaluation.ts`
+- `artifacts/api-server/src/services/__tests__/coverageEvaluation.test.ts`
+- `CLAIMMATE_LOCAL_TEST_REQUIRED.md` (this report)
+
 ## Verified staging-readiness run (Mac, 2026-12-29 — final verification pass)
 
 All commands run from the repo root on this machine. Nothing below is
